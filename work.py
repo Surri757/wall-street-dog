@@ -8,11 +8,14 @@
     0. 退出
 选择「待更新」日期会立即拉数据更新，更新后再次进入菜单即显示「已更新」。
 窗口内完全无数据时（如周一），直接询问「是否更新今日数据？ A.是 / B.否」。
+
+拉数之后的收尾全链（2026-12-01 起不再有计划任务，全部由这里触发）：
+    拉数 → 紫阳/风向标/竞价同步（训练）→ 报告 → 校准 → 研究缓存 → 风向标影子采集兜底
+选「已更新」日期只看报告：不拉数，仅跑校准。
 """
 from __future__ import annotations
 
 import datetime as dt
-import os
 
 import cache_store
 from config import DEFAULT_WORKERS, ROLLING_DAYS
@@ -65,11 +68,8 @@ def _ask_yes_no(trade_date: dt.date, latest: dt.date, workers: int, cal) -> None
         print(f"更新失败: {e}")
         return
     _show_report(trade_date, latest, results, skipped, cands, ctx, calendar=cal)
-    from pipeline import run_calibrate_quiet
-    run_calibrate_quiet()
-    if os.environ.get("WORK_WITH_RESEARCH") == "1":
-        from pipeline import run_research_update_quiet
-        run_research_update_quiet()
+    from pipeline import run_after_report
+    run_after_report(pulled=True)      # 拉数+训练过 → 收尾全链（校准/研究缓存/影子采集）
 
 
 def _menu(status, latest: dt.date, workers: int, cal) -> None:
@@ -109,11 +109,10 @@ def _menu(status, latest: dt.date, workers: int, cal) -> None:
             continue
         status[idx] = (trade_date, True)
         _show_report(trade_date, latest, results, skipped, cands, ctx, calendar=cal)
-        from pipeline import run_calibrate_quiet
-        run_calibrate_quiet()
-        if os.environ.get("WORK_WITH_RESEARCH") == "1":
-            from pipeline import run_research_update_quiet
-            run_research_update_quiet()
+        # pulled：选的是「待更新」日期，本次真拉了数+训练过 → 收尾全链
+        # （校准 → 研究缓存 → 风向标影子采集）；只看已更新的日期仅校准
+        from pipeline import run_after_report
+        run_after_report(pulled=not updated)
 
 
 def main():

@@ -2,20 +2,40 @@
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-rem 解释器选择：① 项目自带 .venv → ② 系统 python（依赖齐全时）→ ③ 首次运行自动装环境
+rem Interpreter selection, falling through level by level; each level must pass envcheck.py:
+rem   1) local override local_python.bat (optional, git-ignored): set "PY=C:\full\path\python.exe"
+rem   2) project .venv -- only if deps are complete; a half-built one is skipped
+rem   3) python on PATH -- only if deps are complete
+rem   4) otherwise: first run bootstraps the environment
+rem KEEP THIS FILE ASCII-ONLY. Under chcp 65001 cmd mis-parses multi-byte text in .bat
+rem files depending on byte layout: a line can be cut mid-way and its tail executed as a
+rem command (2026-12-01). Chinese messages come from envcheck.py / setup_env.py instead.
 set "PY="
-if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
-if not defined PY python -c "import importlib.util as u; raise SystemExit(0 if all(u.find_spec(m) for m in 'pandas numpy requests akshare baostock xgboost sklearn'.split()) else 1)" >nul 2>nul && set "PY=python"
+if exist "local_python.bat" call "local_python.bat"
+if defined PY if not exist "%PY%" (
+  echo [ERROR] interpreter from local_python.bat does not exist: %PY%
+  pause
+  exit /b 1
+)
+if not defined PY if exist ".venv\Scripts\python.exe" (
+  ".venv\Scripts\python.exe" envcheck.py >nul 2>nul && set "PY=.venv\Scripts\python.exe"
+)
+if not defined PY python envcheck.py >nul 2>nul && set "PY=python"
 if not defined PY (
-  echo [环境] 首次运行：正在自动创建虚拟环境并安装依赖。只需这一次，请稍候...
-  set "WALLSTREET_BOOTSTRAP=1"
+  set "WALLSTREET_BOOTSTRAP="
   call setup.bat
-  if not exist ".venv\Scripts\python.exe" (
-    echo [失败] 环境安装失败。也可手动执行：python setup_env.py
-    pause
-    exit /b 1
-  )
-  set "PY=.venv\Scripts\python.exe"
+)
+if not defined PY if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
+if not defined PY (
+  echo [ERROR] environment setup failed. Try: python setup_env.py
+  pause
+  exit /b 1
+)
+rem final gate: wherever the interpreter came from, deps must be complete
+"%PY%" envcheck.py
+if errorlevel 1 (
+  pause
+  exit /b 1
 )
 "%PY%" work.py
 endlocal

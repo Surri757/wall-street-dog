@@ -24,6 +24,12 @@ BOARD_RANGE = (4, 5) # 入围本轮板数：4=明晋5组，5=明晋6组（≥6 �
 # 整体不改变晋级/开→开结果（4 板略差、5 板明显更好）；用户知情后决定采用。
 TURN_GATE_DAYS = 3
 TURN_GATE_PCT = 10.0   # 百分数口径（10.0 = 换手率 10%）
+# 门槛的「占名额」作用（2026-12-02 用户选 C，依据 research_log 五AF 的前向回测）：
+# 加硬门槛后第 1 名晋级率 −18~20pp（CI 排除 0，8/8 个月）、26% 的交易日空仓。
+#   "off"  ：门槛不占名额、不剔除——候选按「席位结构主力 + 晋级概率」直接出，换手只展示；
+#   "hard" ：2026-11-25 的旧行为（不达标的不占名额、进落选观察）。
+# 门槛统计（turn_hi / turn_days）两种模式照算，台账照记。
+TURN_GATE_MODE = "off"
 
 # ── 路径 ──────────────────────────────────────────────────────────────
 DATA_DIR = os.path.join("out", "research", "vane")
@@ -31,6 +37,11 @@ LEDGER_CSV = os.path.join(DATA_DIR, "ledger.csv")
 REPORT_TXT = os.path.join(DATA_DIR, "report_latest.txt")
 LAST_SCAN_JSON = os.path.join(DATA_DIR, "last_scan.json")   # 当日是否跑过+票数
 TURNOVER_DIR = os.path.join(DATA_DIR, "turnover")  # 本地换手库：<日期>.csv（code, 换手率%）
+# 换手融合影子榜（只影子，不切生产）：把「换手对晋级的贡献」作为 logit 调整加到模型分上，
+# 得到一个与生产并排的影子排序。参数件来自 out/research/vane/turn_adapt/models/
+# （全样本 778 行拟合）；证据等级：对纯第一层 +2.6pp [−2.0, +7.9]，不显著——攒够样本再决定。
+TURNSHADOW_PARAMS = os.path.join(DATA_DIR, "turn_adapt", "models", "turnfuse_params.json")
+TURNSHADOW_CSV = os.path.join(DATA_DIR, "turnfuse_shadow.csv")
 
 # ── 三日模型（2026-11-22 立项，口径冻结见 vane/RESEARCH.md） ─────────
 CADENCE_DAYS = 3            # 重训节奏（交易日）：trained_at 距今 ≥3 日则重训
@@ -84,11 +95,13 @@ def _ensure_in_data_dir(*paths: str) -> None:
 
 
 _ensure_in_data_dir(LEDGER_CSV, REPORT_TXT, LAST_SCAN_JSON, TURNOVER_DIR,
-                    PREMIUM_MODEL_JSON, PREMIUM_SHADOW_JSON, PREMIUM_SHADOW_CSV)
+                    PREMIUM_MODEL_JSON, PREMIUM_SHADOW_JSON, PREMIUM_SHADOW_CSV,
+                    TURNSHADOW_CSV)
 
 # ── 复用主工程口径（不复制数值，防分叉） ─────────────────────────────
 __all__ = ["WINDOW", "MAX_GAP", "TOP_N", "BOARD_RANGE",
-           "TURN_GATE_DAYS", "TURN_GATE_PCT", "TURNOVER_DIR",
+           "TURN_GATE_DAYS", "TURN_GATE_PCT", "TURN_GATE_MODE", "TURNOVER_DIR",
+           "TURNSHADOW_PARAMS", "TURNSHADOW_CSV",
            "DATA_DIR", "LEDGER_CSV", "REPORT_TXT", "LAST_SCAN_JSON",
            "CADENCE_DAYS", "MODEL_DIR", "MODEL_JSON", "MODEL_LGR_JSON",
            "MODEL_XGB_JSON", "MODEL_PREV_JSON", "ISO_JSON",

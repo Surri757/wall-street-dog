@@ -1,16 +1,19 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-rem 一键注册每交易日 15:10 自动复盘计划任务（main.py + calibrate.py + research_scan）
-rem 与收盘保护对齐：15:05 后才接受收盘快照；需对本弹窗确认或以管理员运行
+rem Register the weekday 15:10 scheduled task that runs run_daily.bat (review + calibration +
+rem research cache + vane shadow collection). Snapshots are only accepted after the 15:05
+rem close protection. A confirmation prompt or "Run as administrator" may be required.
+rem KEEP THIS FILE ASCII-ONLY: under chcp 65001 cmd mis-parses multi-byte text in .bat files.
 schtasks /create /tn "WallStreetDogDaily" /tr "\"%~dp0run_daily.bat\"" /sc weekly /d MON,TUE,WED,THU,FRI /st 15:10 /f
-if %errorlevel%==0 (
+set "RC=%errorlevel%"
+if "%RC%"=="0" (
   echo.
-  echo 注册成功：每交易日 15:10 自动复盘+校准，日志见 out\auto.log
-  echo 查看: schtasks /query /tn "WallStreetDogDaily"
-  echo 删除: schtasks /delete /tn "WallStreetDogDaily" /f
+  echo [OK] Task registered: every trading day at 15:10. Log: out\auto.log
+  echo Query : schtasks /query /tn "WallStreetDogDaily"
+  echo Remove: schtasks /delete /tn "WallStreetDogDaily" /f
 ) else (
   echo.
-  echo 注册失败：请右键本脚本，选择"以管理员身份运行"后重试
+  echo [ERROR] Registration failed. Right-click this script, "Run as administrator", then retry.
 )
 pause

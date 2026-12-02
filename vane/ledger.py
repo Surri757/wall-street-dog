@@ -90,13 +90,16 @@ def register(trade_date: dt.date, picks: list[dict],
 
 
 def mark_scanned(trade_date: dt.date, n_picks: int, miss_days: int,
-                 gated: list | None = None) -> None:
+                 gated: list | None = None, turnfuse: dict | None = None) -> None:
     """scan 跑过即留痕（区分「今日无候选」与「模块没跑」；section_lines 依据）。
 
-    gated：被换手门槛挡下的候选摘要列表，供主报告区块如实展示「谁被挡、为什么」。
+    gated：换手未达标的候选摘要列表，供主报告区块如实展示（TURN_GATE_MODE="off"
+    起只作参考，不占名额）。turnfuse：换手融合影子的当日摘要（只影子，不切生产）。
     """
     mark = {"date": trade_date.isoformat(), "n_picks": n_picks,
             "miss_days": miss_days, "gated": gated or []}
+    if turnfuse:
+        mark["turnfuse"] = turnfuse
     fstore.write_text(C.LAST_SCAN_JSON, json.dumps(mark, ensure_ascii=False))
 
 

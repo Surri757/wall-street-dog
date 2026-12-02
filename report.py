@@ -596,10 +596,17 @@ def write_report(results: list[dict], skipped: list[dict], cands: list[dict],
         vane_block = vane.section_lines(trade_date)
     except Exception:
         vane_block = []
+    # 带节奏席位（2026-12-01）：同样独立成节、紧跟风向标。零网络只读 hotseats
+    # 状态文件；当日没算过整节省略
+    try:
+        import hotseats
+        hot_block = hotseats.section_lines(trade_date)
+    except Exception:
+        hot_block = []
     # 明日关注清单紧跟决策摘要：四个模式（龙头/打板/+5%盯盘/紫阳甄选）的票
     # 统一关注分排序合并成一张名单（≤WATCHLIST_SHOW 只）——分数越高越看好。
     watch = _watchlist_lines(board, slam, tomorrow, zy_rows)
-    lines[head:head] = vane_block + summary + watch
+    lines[head:head] = vane_block + hot_block + summary + watch
 
     # ▎台账核账区（复盘末尾统一展示：买卖记录与累计成绩属事后对账）
     # 入口在 ledger.tracking_sections：持进程互斥锁更新两本账，单本账异常不拖垮报告

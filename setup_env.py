@@ -7,12 +7,15 @@
     Windows        双击 setup.bat（work.bat 首次运行也会自动调用）
     macOS / Linux  python3 setup_env.py
 
-安装源顺序：环境变量 PIP_INDEX_URL（如果你设了）→ PyPI 官方源 → 清华镜像。
+安装源顺序：环境变量 PIP_INDEX_URL（如果你设了）→ pip 默认源（没配 pip.ini 时即 PyPI 官方源）→ 清华镜像。
 每个源先用 pip 自己做一次探测（限时下载 pip 自身的小包），不通或太慢就换下一个。
+全部失败时不留半成品：本次新建的 .venv 会被清掉——启动器见 .venv 就用，空壳会让
+下一次运行死在 import 上（2026-12-01 计划任务里网络超时，46 分钟后留下的正是这种空壳）。
 """
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,11 +66,12 @@ def reachable(py: str, index) -> bool:
 
 def main() -> int:
     py = venv_python()
-    if not os.path.exists(py):
+    created = not os.path.exists(py)
+    if created:
         print(f"[环境] 创建虚拟环境 .venv（Python {sys.version.split()[0]}）…")
         venv.create(VENV_DIR, with_pip=True)
     for index in candidate_indexes():
-        print(f"[环境] 安装源：{index or 'PyPI 官方源'}")
+        print(f"[环境] 安装源：{index or 'pip 默认源'}")
         if not reachable(py, index):
             print("       不通或太慢，换下一个源")
             continue
@@ -83,6 +87,10 @@ def main() -> int:
             print("       macOS / Linux：.venv/bin/python work.py")
             return 0
         print("       安装失败，换下一个源重试")
+    if created:
+        # 本次新建的半成品不留：启动器见 .venv 就用，空壳会让下一次运行死在 import 上
+        shutil.rmtree(VENV_DIR, ignore_errors=True)
+        print("       已清掉本次新建的半成品 .venv，下次运行会重新创建")
     print()
     print("[失败] 依赖安装失败：请检查网络后重新运行 setup.bat（或 python setup_env.py）。")
     return 1

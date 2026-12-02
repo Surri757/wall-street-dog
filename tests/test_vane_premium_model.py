@@ -30,6 +30,7 @@ sys.path.insert(0, ROOT)
 
 import vane.config as VC  # noqa: E402
 import vane.premium_model as PM  # noqa: E402
+import vane.screen as VS  # noqa: E402
 
 VALIDATION = "2026-11-20"
 FEAT_DEFAULTS = {"B": 4, "span": 4, "breaks": 0, "seal_ratio": 0.3,
@@ -81,12 +82,20 @@ def _patch_paths(tmp):
     VC.PREMIUM_MODEL_JSON = os.path.join(tmp, "premium_model.json")
     VC.PREMIUM_SHADOW_JSON = os.path.join(tmp, "shadow_daily.json")
     VC.PREMIUM_SHADOW_CSV = os.path.join(tmp, "shadow_daily.csv")
+    # 交易日历离线：daily_shadow → _enrich_today_features 借 vane.screen._window_days
+    # 取回看窗口，会拉真实日历并重写 out/trade_calendar.txt，再联网取 20 日涨停池。
+    # 给空日历即走「特征管道失败」的中位数兜底——与被测的失败隔离 / 层隔离无关
+    saved["_vs_calendar"] = VS.trade_calendar
+    VS.trade_calendar = lambda: []
     return saved
 
 
 def _restore_paths(saved):
     for k, v in saved.items():
-        setattr(VC, k, v)
+        if k == "_vs_calendar":
+            VS.trade_calendar = v
+        else:
+            setattr(VC, k, v)
 
 
 def _install_stub(records_by_layer=None, raise_load=False, sync_fn=None):

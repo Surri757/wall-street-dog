@@ -64,19 +64,23 @@ def sort_key(r: dict) -> tuple:
 
 
 def select(rows: list[dict], top_n: int,
-           board_range: tuple, key=None) -> tuple[list[dict], list[dict]]:
-    """入围 + 换手门槛 + 排序 + 名额截断。
+           board_range: tuple, key=None, gate: str = "off") -> tuple[list[dict], list[dict]]:
+    """入围 + 排序 + 名额截断。
 
     key 缺省=启发式 sort_key（板高>断板>跨度>封成比）；模型主排时传入
-    model.model_rank_key（分高优先、启发式兜底保确定性）。
-    换手门槛（2026-11-25）：行上 turn_ok=False 的不占名额——用户的口径是
-    「本轮高换手天数不足的没有参与必要」，所以它排在一切之后，进落选观察。
+    排序键（分高优先、启发式兜底保确定性）。
+    gate = 换手门槛的「占名额」作用（vane.config.TURN_GATE_MODE，由调用方传入）：
+      "off"  门槛不占名额、不剔除——行上 turn_ok 只作展示（2026-12-02 起）；
+      "hard" turn_ok=False 的行不占名额、进落选观察（2026-11-25 旧口径）。
     没有 turn_ok 字段的行（旧数据/非 4、5 板组）按不设门槛处理。
     返回 (picks 占名额的前 top_n, bench 落选观察：名额已满的在前、门槛外的在后)。
     """
     in_range = [r for r in rows if int(r.get("B") or 0) in board_range]
-    gated_out = [r for r in in_range if r.get("turn_ok") is False]
-    qual = [r for r in in_range if r.get("turn_ok") is not False]
+    if gate == "hard":
+        gated_out = [r for r in in_range if r.get("turn_ok") is False]
+        qual = [r for r in in_range if r.get("turn_ok") is not False]
+    else:
+        gated_out, qual = [], list(in_range)
     qual.sort(key=key or sort_key)
     return qual[:top_n], qual[top_n:] + sorted(gated_out, key=sort_key)
 

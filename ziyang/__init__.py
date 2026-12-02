@@ -95,9 +95,16 @@ def daily_sync(trade_date: dt.date | None = None) -> str:
         print(f"[紫阳] 军团刷新失败（{type(e).__name__}），先验沿用旧档")
     try:
         from . import legion
-        print(f"[军团] {legion.daily_tick()}")  # 月边界自动重排（评审段全离线）
+        print(f"[军团] {legion.daily_tick()}")  # 每 3 个交易日从头重选；其余日只刷新证据与权重
     except Exception as e:                      # noqa: BLE001 进化失败沿用现名单
         print(f"[军团] 进化失败（{type(e).__name__}: {e}），沿用现有名单")
+    # 共击画像每日刷新（2026-12-01）：此前只在手动 `python -m ziyang.fusion` 里算，
+    # fusion_profile.json 自 11-22 起没再更新过。放在军团 tick 之后，读到的是当日名单。
+    try:
+        from .fusion import co_attack_stats
+        co_attack_stats()
+    except Exception as e:                      # noqa: BLE001 画像失败不阻断主链
+        print(f"[紫阳] 共击画像刷新失败（{type(e).__name__}），沿用旧画像")
     vmsg = "核验跳过（异常）"
     try:
         t0 = _time.time(); vmsg = ledger.verify(today, seat); t["核验"] = _time.time() - t0

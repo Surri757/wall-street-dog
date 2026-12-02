@@ -30,6 +30,7 @@ from data_source import (cache_is_valid, fetch_concept_boards, fetch_spot,
 
 # 旁路子包 → (报告里的简称, 是否接收入口层已拉的交易日历)；顺序即同步顺序
 _BYPASS_MODULES = (("紫阳", "ziyang", False),      # 自带 baostock 磁盘日历
+                   ("带节奏席位", "hotseats", True),  # 先于风向标：风向标要读它的当红席位标签
                    ("风向标", "vane", True),
                    ("竞价采集", "auction", True))
 
@@ -366,8 +367,8 @@ def _run_child_quiet(script: str, args: list[str], tag: str, timeout: int) -> No
 def run_research_update_quiet() -> None:
     """静默滚动研究缓存（research_scan --update，约1-3分钟）。
 
-    可选步骤：main --with-research 或环境变量 WORK_WITH_RESEARCH=1 时触发；
-    run_daily.bat 已含独立步骤，交互模式默认跳过（避免等待）。
+    何时触发见 run_after_report：work 拉数后恒跑；只看已更新的日期默认跳过
+    （避免等待），main --with-research 或环境变量 WORK_WITH_RESEARCH=1 可追加。
     窗口锚点自 2026-09-15 起冻结（research_scan.window_start）：--update 只向后
     延伸，不再把研究窗口重裁到运行当日——此前那句「跑之前先留当天快照」的
     警告已过期（旧实现会滑动窗口、让历史事件蒸发）。
@@ -381,3 +382,30 @@ def run_calibrate_quiet() -> None:
     入口层（main/work）在报告生成后调用——用户每天只需一个动作，研究侧数据自动滚动。
     """
     _run_child_quiet("calibrate.py", [], "校准", 600)
+
+
+def run_vane_premium_quiet() -> None:
+    """静默链跑 vane_premium_daily.py（premium11 影子样本采集兜底）。
+
+    与主链里的 vane.daily_sync 是同一组动作（universe 快照 / T+2 结算回填 /
+    shadow_daily / forward_ledger），每步幂等、已做即跳过，另带交易日历守卫、
+    逐步隔离与心跳日志。此前挂在 run_daily.bat 尾部兜底；2026-12-01 起计划任务
+    取消，改由 work 拉数后的收尾链触发（见 run_after_report）。
+    """
+    _run_child_quiet("vane_premium_daily.py", [], "风向标影子采集", 900)
+
+
+def run_after_report(pulled: bool = False, with_research: bool = False) -> None:
+    """报告出来之后的收尾链——main 与 work 的唯一挂点。
+
+    校准恒跑。研究缓存滚动在 pulled / with_research / 环境变量 WORK_WITH_RESEARCH=1
+    任一成立时跑；风向标影子采集兜底只在 pulled 时跑。
+    pulled = 本次真的拉了数并训练过（work 里选的是「待更新」日期）。2026-12-01 起
+    不再有计划任务：原 run_daily.bat 在主链之外补跑的步骤，全部改由这个动作触发，
+    不再自行运行。
+    """
+    run_calibrate_quiet()
+    if pulled or with_research or os.environ.get("WORK_WITH_RESEARCH") == "1":
+        run_research_update_quiet()
+    if pulled:
+        run_vane_premium_quiet()
