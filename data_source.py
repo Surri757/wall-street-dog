@@ -21,7 +21,7 @@ from datasources.kline import fetch_daily, fetch_turnover
 from datasources.pools import (build_candidates_from_pools,
                                fetch_history_pool_candidates, fetch_industry_em,
                                fetch_pool_extras, fill_industry_local, norm_pool_row,
-                               parse_pool, pool_raw)
+                               parse_pool, pool_raw, pool_status)
 from datasources.concepts import (fetch_board_closes, fetch_close_range,
                                   fetch_concept_boards, fetch_stock_concepts)
 from datasources.calendar import resolve_trade_date, trade_calendar

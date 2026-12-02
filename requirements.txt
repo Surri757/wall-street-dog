@@ -13,3 +13,8 @@ xgboost>=2.0,<4
 # 两者都是纯 Python 包，各平台/各 Python 版本通用。
 akshare==1.18.56
 baostock==0.9.1
+# 时区数据：clock.py 用 zoneinfo 取北京时间，而 Windows 没有系统 tz 数据库。
+# 此前靠 pandas 在 win32 上传递带入（pandas 的 Requires-Dist 含
+# `tzdata; sys_platform == "win32"`）——那是**间接依赖**，pandas 换版本就可能断。
+# 时区是盘中/收盘守卫的判据基础，显式声明。
+tzdata; sys_platform == "win32"

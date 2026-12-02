@@ -25,10 +25,22 @@ MIN_DELTA = 0.010                # 最小经济幅度 1.0pp
 MIN_MEAN = 0.003                 # 过线还须组内 ret_oc 均值 > +0.3%（往返成本约 0.15%）
 
 # ── 路径 ──────────────────────────────────────────────────────────────
-DATA_DIR = os.path.join("out", "research", "auction")
-LEDGER_DIR = os.path.join(DATA_DIR, "ledger")       # 台账按执行日分片：<执行日>.csv
-MINUTE_DIR = os.path.join(DATA_DIR, "minute")       # 执行日分钟路径原料（体积大，gitignore）
-ARCHIVE_DIR = os.path.join("out", "archive")        # 信号日封板/炸板名单来源
+# 随 --out 统一重算（此前硬编码 "out"：--out D:\foo 时竞价台账仍写进默认目录，
+# 两棵树的信号日名单互相看不见）
+_OUT_DIR = "out"
+
+
+def _apply_paths(out_dir: str) -> None:
+    """按输出目录重算落盘路径常量。"""
+    global DATA_DIR, LEDGER_DIR, MINUTE_DIR, ARCHIVE_DIR
+    DATA_DIR = os.path.join(out_dir, "research", "auction")
+    LEDGER_DIR = os.path.join(DATA_DIR, "ledger")       # 台账按执行日分片：<执行日>.csv
+    MINUTE_DIR = os.path.join(DATA_DIR, "minute")       # 执行日分钟路径原料（体积大，gitignore）
+    ARCHIVE_DIR = os.path.join(out_dir, "archive")      # 信号日封板/炸板名单来源
+
+
+DATA_DIR = LEDGER_DIR = MINUTE_DIR = ARCHIVE_DIR = ""
+_apply_paths(_OUT_DIR)
 
 # 台账列（列序即 CSV 列序）
 COLS = ("exec_date", "signal_date", "code", "name", "group", "lianban",
@@ -45,6 +57,14 @@ def _ensure_in_data_dir(*paths: str) -> None:
     for p in paths:
         if not os.path.abspath(p).startswith(root + os.sep):
             raise ValueError(f"落盘路径越界（须在 {root} 内）: {p}")
+
+
+def set_out_dir(out_dir: str) -> None:
+    """随 --out 重算落盘路径（并重跑路径越界守卫）。"""
+    global _OUT_DIR
+    _OUT_DIR = out_dir
+    _apply_paths(out_dir)
+    _ensure_in_data_dir(LEDGER_DIR, MINUTE_DIR)
 
 
 _ensure_in_data_dir(LEDGER_DIR, MINUTE_DIR)

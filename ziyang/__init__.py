@@ -29,6 +29,7 @@ import datetime as dt
 from pathlib import Path
 
 import fstore
+from syncmsg import SyncMsg
 
 __all__ = ["daily_sync", "selection_line", "selection_rows", "get_predictions",
            "verify_pending", "profile_summary", "prediction_accuracy"]
@@ -44,6 +45,8 @@ def daily_sync(trade_date: dt.date | None = None) -> str:
     """
     import time as _time
 
+    import clock
+    from . import config as C
     from . import ledger
     from .profile import build_profile
     from .screen import predict
@@ -55,11 +58,19 @@ def daily_sync(trade_date: dt.date | None = None) -> str:
     trade_date = trade_date or anchor
     if trade_date != anchor:
         return f"紫阳同步跳过（{trade_date} 非最新已收盘交易日）"
-    today = dt.date.today()
-    if trade_date == today and now_cn().time() < dt.time(15, 5):
+    # 2026-12-02 复审 B-2：日期基准改北京日（clock.cn_today()），与 now_cn()
+    # 的时刻同源。此前用宿主机本地日 dt.date.today()：宿主机非北京时区时
+    # （北京 00:00~08:00 = UTC 前一天 16:00~24:00）两者差一天 → 盘中守卫
+    # 判错（该跑时跳过 / 不该跑时照跑）。
+    today = clock.cn_today()
+    if trade_date == today and now_cn().time() < dt.time(*C.AFTER_CLOSE_TIME):
         return "紫阳同步跳过（盘中，收盘后运行）"
 
     t: dict = {}
+    # 降级累计（复审#5）：各阶段异常被捕获后只打印，最终若返回普通 str 会被
+    # pipeline 记成 ok:true —— sync_status.json/主报告分不清「正常完成」与
+    # 「带降级完成」。这里收集降级原因，末尾据此返回 SyncMsg(ok=False)。
+    degraded: list[str] = []
     t0 = _time.time(); seat = update_seat_trades(); t["席位"] = _time.time() - t0
     t0 = _time.time(); snap = fetch_snapshot_any(); t["快照"] = _time.time() - t0
     # 步骤隔离（路线图#7）：verify 失败不得阻断预判登记——两者数据上无依赖
@@ -73,13 +84,19 @@ def daily_sync(trade_date: dt.date | None = None) -> str:
         # 步骤隔离同核验：predict 读的是上一版 profile.json，画像重建抛错
         # 不该连带当日预判登记一起丢（断一天=丢一个不可补的独立日）
         profile = {}
+        degraded.append(f"画像重建失败（{type(e).__name__}）")
         print(f"[紫阳] 画像重建失败（{type(e).__name__}: {e}），预判沿用上一版画像")
     save_bars_cache(cache)
     t["画像"] = _time.time() - t0
     try:
         from .seatdata import snapshot_ths_pool
-        snapshot_ths_pool()                     # 题材资产保全（一年滚动窗口）
+        # 内部吞掉的失败也要留痕（复审#5）：snapshot_ths_pool 请求失败/空池
+        # 返回 None 而不抛，只靠 except 收不到 → 整体仍记 ok:true。
+        if snapshot_ths_pool() is None:         # 题材资产保全（一年滚动窗口）
+            degraded.append("THS 快照未落地（接口不可用或返回空）")
+            print("[紫阳] THS 快照未落地（接口不可用或返回空），次日需补拉")
     except Exception as e:                      # noqa: BLE001 快照失败不阻断主链
+        degraded.append(f"THS 快照失败（{type(e).__name__}）")
         print(f"[紫阳] THS 快照失败（{type(e).__name__}），次日需补拉")
     # H3 修复（deep7 资产盘点）：题材特征表须随 THS 快照同步重建——此前只在
     # 手动跑 -m ziyang.themed 时更新，daily_sync 不触发 → 特征表静默失鲜
@@ -87,21 +104,30 @@ def daily_sync(trade_date: dt.date | None = None) -> str:
         from .themed import build_features
         build_features()
     except Exception as e:                      # noqa: BLE001 特征失败不阻断主链
+        degraded.append(f"题材特征重建失败（{type(e).__name__}）")
         print(f"[紫阳] 题材特征重建失败（{type(e).__name__}），特征表可能滞后")
     try:
         from .fusion import ensure_partner_trades
-        ensure_partner_trades()                 # 军团 CSV 保鲜（路线图#2）
+        pf = ensure_partner_trades() or []      # 军团 CSV 保鲜（路线图#2）
+        if pf:
+            degraded.append("军团明细刷新降级（" + "、".join(pf) + "）")
     except Exception as e:                      # noqa: BLE001 军团旧档不阻断主链
+        degraded.append(f"军团刷新失败（{type(e).__name__}）")
         print(f"[紫阳] 军团刷新失败（{type(e).__name__}），先验沿用旧档")
     try:
         from . import legion
-        print(f"[军团] {legion.daily_tick()}")  # 月边界自动重排（评审段全离线）
+        lmsg = legion.daily_tick()              # 月边界自动重排（评审段全离线）
+        print(f"[军团] {lmsg}")
+        if not getattr(lmsg, "ok", True):
+            degraded.append(f"军团进化降级（{getattr(lmsg, 'error', None) or lmsg}）")
     except Exception as e:                      # noqa: BLE001 进化失败沿用现名单
+        degraded.append(f"军团进化失败（{type(e).__name__}）")
         print(f"[军团] 进化失败（{type(e).__name__}: {e}），沿用现有名单")
     vmsg = "核验跳过（异常）"
     try:
         t0 = _time.time(); vmsg = ledger.verify(today, seat); t["核验"] = _time.time() - t0
     except Exception as e:                      # noqa: BLE001
+        degraded.append(f"核验失败（{type(e).__name__}）")
         print(f"[紫阳] 核验失败（{type(e).__name__}: {e}）——不阻断预判登记，明日重跑补账")
     t0 = _time.time()
     pred = predict(snapshot=snap)
@@ -122,7 +148,11 @@ def daily_sync(trade_date: dt.date | None = None) -> str:
             f.write(f"{now_cn():%Y-%m-%d %H:%M:%S} {summary}\n")
     except Exception:                            # noqa: BLE001 日志失败不影响主链
         pass
-    return summary
+    if degraded:
+        # 带降级完成：结构化 ok=False，报告/sync_status 据此明示（复审#5）。
+        # 仍是 str 子类，print/CLI/startswith 等既有消费方行为逐位不变。
+        return SyncMsg(summary, ok=False, error="；".join(degraded))
+    return SyncMsg(summary, ok=True)
 
 
 def selection_rows(trade_date: dt.date) -> list[dict]:

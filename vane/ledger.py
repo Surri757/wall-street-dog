@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 
+import clock
 import fstore
 from data_source import parse_pool, pool_raw
 
@@ -55,13 +56,17 @@ def rows_for(trade_date: dt.date) -> list[dict]:
 
 
 def register(trade_date: dt.date, picks: list[dict],
-             regen_same_day: bool = False) -> str:
+             regen_same_day: bool = False, note: str = "") -> str:
     """登记当日记选（预注册纪律；与 ziyang.ledger.register 同款守则：
-    跨日冻结，当日重跑允许重登——收盘后池数据偶有延迟补全）。"""
+    跨日冻结，当日重跑允许重登——收盘后池数据偶有延迟补全）。
+
+    note：当日的数据缺口说明（如缺池日）——写进登记行的 note 列，事后翻台账
+    仍能看出「这天的板数是在缺数据的前提下算出来的」。
+    """
     ledger = _load()
     key = trade_date.isoformat()
     if any(r["date"] == key and r["code"] for r in ledger):
-        if regen_same_day and trade_date == dt.date.today():
+        if regen_same_day and trade_date == clock.cn_today():
             ledger = [r for r in ledger if r["date"] != key]
         else:
             return f"{trade_date} 已登记，拒绝覆写（预注册纪律）"
@@ -80,7 +85,7 @@ def register(trade_date: dt.date, picks: list[dict],
             "score100": p.get("score100", ""),
             "round_dates": "|".join(p.get("round_dates") or []),
             "status": "pending", "verify_date": "", "promoted": "",
-            "next_pct": "", "note": "",
+            "next_pct": "", "note": note or p.get("note", ""),
             "turn_days": p.get("turn_days", ""), "turn_hi": p.get("turn_hi", ""),
             "turn_max": p.get("turn_max", ""), "turn_seq": p.get("turn_seq", ""),
         })
@@ -90,13 +95,21 @@ def register(trade_date: dt.date, picks: list[dict],
 
 
 def mark_scanned(trade_date: dt.date, n_picks: int, miss_days: int,
-                 gated: list | None = None) -> None:
+                 gated: list | None = None, miss_day_list: list | None = None,
+                 error: str = "") -> None:
     """scan 跑过即留痕（区分「今日无候选」与「模块没跑」；section_lines 依据）。
 
     gated：被换手门槛挡下的候选摘要列表，供主报告区块如实展示「谁被挡、为什么」。
+    miss_day_list：窗口内缺池日的 ISO 日期清单（主报告如实展示——此前只落
+    盘不渲染，用户看不出某天池数据缺失）。
+    error：本次因故放弃（如池取数失败）时的说明；非空即表示「跑了但没出结果」。
     """
     mark = {"date": trade_date.isoformat(), "n_picks": n_picks,
             "miss_days": miss_days, "gated": gated or []}
+    if miss_day_list:
+        mark["miss_day_list"] = list(miss_day_list)
+    if error:
+        mark["error"] = error
     fstore.write_text(C.LAST_SCAN_JSON, json.dumps(mark, ensure_ascii=False))
 
 
@@ -127,7 +140,7 @@ def _next_pct_from_bars(code: str, base_iso: str, today: dt.date):
 
 def verify(today: dt.date | None = None) -> str:
     """核验所有 pending 且 T+1 已到的登记行（纯记录，不预测）。"""
-    today = today or dt.date.today()
+    today = today or clock.cn_today()
     ledger = _load()
     changed = 0
     for r in ledger:

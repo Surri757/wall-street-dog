@@ -28,17 +28,23 @@ from __future__ import annotations
 
 import datetime as dt
 
+import clock
+from syncmsg import SyncMsg
+
 __all__ = ["daily_sync", "section_lines", "verify_pending"]
 __version__ = "2.0.0"
 
 
 def daily_sync(trade_date: dt.date | None = None,
-               calendar: list | None = None) -> str:
+               calendar: list | None = None,
+               now: dt.datetime | None = None) -> str:
     """当日同步：核验标签 → 三日门 → 模型评分主排 → 登记 → 报告 → 每日微调。
 
     幂等，可重复跑。守卫：trade_date 非最新已收盘交易日（历史查看）或
     盘中（<15:05）→ 跳过。模型任一环节失败回退启发式排序（留痕不静默）。
     calendar：入口层已拉的交易日历（免重复下载；None 则自取）。
+    now：可注入的「当前时刻」（测试用；默认走**北京时间** clock.now_cn——
+    此前用宿主机本地钟，非北京时区时 15:05 守卫整体平移 8 小时）。
     """
     from data_source import resolve_trade_date, trade_calendar
 
@@ -51,7 +57,8 @@ def daily_sync(trade_date: dt.date | None = None,
     trade_date = trade_date or anchor
     if trade_date != anchor:
         return f"风向标跳过（{trade_date} 非最新已收盘交易日）"
-    if trade_date == dt.date.today() and dt.datetime.now().time() < dt.time(15, 5):
+    now = clock.now_cn() if now is None else now
+    if trade_date == now.date() and now.time() < clock.after_close_time():
         return "风向标跳过（盘中，收盘后运行）"
 
     # 0) 核验到期 pending（标签回填——模型训练数据源，先于训练）
@@ -72,7 +79,18 @@ def daily_sync(trade_date: dt.date | None = None,
     # 2) 候选构建 → 模型评分主排（模型可用）→ 名额截断
     built = build_rows(trade_date)
     if built.get("error"):
-        return f"风向标：{built['error']}"
+        # 失败也要留痕：主报告区块据此渲染「本次放弃」，用户才分得清
+        # 「今天没信号」与「模块挂了/数据缺了」（此前直接 return，整节省略）
+        miss = built.get("miss_days") or []
+        try:
+            ledger.mark_scanned(trade_date, 0, len(miss),
+                                 miss_day_list=miss,
+                                 error=built["error"])
+        except Exception as e:                     # noqa: BLE001 留痕失败不阻断
+            print(f"[风向标] 失败留痕写入异常（{type(e).__name__}: {e}）")
+        # 结构化失败状态（复审#5）：普通字符串会被 pipeline 记成 ok:true，
+        # sync_status.json 失真、主报告失败提示不出现
+        return SyncMsg(f"风向标：{built['error']}", ok=False, error=built["error"])
     rows = built["rows"]
     if meta:
         try:
@@ -101,9 +119,13 @@ def daily_sync(trade_date: dt.date | None = None,
                   model_note=mnote)
 
     # 3) 登记（含 model_version/model_score/shadow_rank/换手统计 归因列）+ 留痕
-    rmsg = ledger.register(trade_date, picks, regen_same_day=True)
+    # 缺池日写进登记行 note：事后翻台账仍能看出这天的板数是在缺数据前提下算的
+    miss_days = built.get("miss_days") or []
+    note = ("缺池日 " + "、".join(miss_days)) if miss_days else ""
+    rmsg = ledger.register(trade_date, picks, regen_same_day=True, note=note)
     ledger.mark_scanned(trade_date, len(picks),
-                        len(result.get("miss_days") or []), gated=gated)
+                        len(miss_days), gated=gated,
+                        miss_day_list=miss_days)
 
     # 3b) premium11 溢价影子对照：独立工件/台账，只出影子榜；任何失败留痕，
     #     不阻断旧晋级模型主排与后续微调。须在 report.render 前挂入 result，
@@ -214,6 +236,19 @@ def section_lines(trade_date: dt.date) -> list[str]:
     if not rows:
         lines.append(T.dim("  （今日无 4板/5板 晋级候选——空间断层或情绪冰点，"
                            "如实空缺）"))
+    # 本次放弃（池取数失败等）→ 必须明示，不能让读者把「模块挂了」误读成
+    # 「今天没信号」
+    err = str((mark or {}).get("error") or "")
+    if err:
+        lines.append(T.dim(f"  ⚠ 本次放弃登记：{err}"))
+    # 缺池日：此前只落 last_scan.json、从不渲染——用户日常读的 report_latest.txt
+    # 完全看不出某天池数据缺失（板数可能被低估，真 4/5 板股会因此不进候选）
+    miss_list = [str(x) for x in ((mark or {}).get("miss_day_list") or [])]
+    if miss_list:
+        shown = "、".join(miss_list[:6])
+        more = f"等{len(miss_list)}天" if len(miss_list) > 6 else ""
+        lines.append(T.dim(f"  ⚠ 池缺日 {len(miss_list)} 天（{shown}{more}）"
+                           "——板数可能被低估，可重跑补齐"))
     for r in rows:
         stars = _stars(r.get("score100"))
         star_s = f"{stars} " if stars else ""

@@ -31,6 +31,18 @@ sys.path.insert(0, ROOT)
 import vane.config as VC  # noqa: E402
 import vane.premium_model as PM  # noqa: E402
 
+
+def _stub_enrich():
+    """daily_shadow 唯一的真实取数触点 = _enrich_today_features（VM._window_days/
+    _load_pools → 日历/池网络）。测试行已自带 12 特征，桩成恒等即全离线
+    （复审#14：此前这 4 个用例被标 network，CI 离线跳过 → 生产失败隔离/层隔离/
+    影子 CSV 重建/forward 台账隔离失去回归保护）。返回原函数供 finally 还原。
+    """
+    orig = PM._enrich_today_features
+    PM._enrich_today_features = lambda trade_date, rows: [dict(r) for r in rows]
+    return orig
+
+
 VALIDATION = "2026-11-20"
 FEAT_DEFAULTS = {"B": 4, "span": 4, "breaks": 0, "seal_ratio": 0.3,
                  "fbt_min": 570, "log_close": 1.1, "log_ltsz": 1.5,
@@ -89,6 +101,11 @@ def _restore_paths(saved):
         setattr(VC, k, v)
 
 
+# stub 安装时保存的真实 premium_data（sys.modules 原值, vane 包属性原值）；
+# _uninstall_stub 据此原样还原。None = 当前无 stub 占用（复审#9）。
+_REAL_PD = None
+
+
 def _install_stub(records_by_layer=None, raise_load=False, sync_fn=None):
     mod = types.ModuleType("vane.premium_data")
 
@@ -103,18 +120,43 @@ def _install_stub(records_by_layer=None, raise_load=False, sync_fn=None):
     mod.load_labels = load_labels
     if sync_fn is not None:
         mod.sync_forward_ledger = sync_fn
-    sys.modules["vane.premium_data"] = mod
     # 同步包属性：`from . import premium_data` 会优先取包属性，仅换 sys.modules
     # 会让 stub 被真实模块绕过（跨文件共跑时隔离失效）。
     import vane as _vane
+    global _REAL_PD
+    if _REAL_PD is None:
+        # 首次安装才保存真实模块（sys.modules 原值 + 包属性原值）；同一用例内
+        # 重复安装（换 sync_fn）不覆盖，否则会把上一个 stub 误当真实模块存下。
+        _REAL_PD = (sys.modules.get("vane.premium_data"),
+                    getattr(_vane, "premium_data", None))
+    sys.modules["vane.premium_data"] = mod
     setattr(_vane, "premium_data", mod)
     return mod
 
 
 def _uninstall_stub():
-    sys.modules.pop("vane.premium_data", None)
+    """还原真实模块对象（复审#9），而非一删了之；无活动 stub 时幂等 no-op。
+
+    此前只 pop sys.modules + delattr：真实模块被丢弃，跨文件共跑时
+    test_vane_premium_data 持有的 PD 与 sys.modules 不再同一，后续 import
+    触发重导入（重跑导入副作用、丢模块级状态）。现在按安装时保存的原值
+    原样还原（对象同一性）。_REAL_PD is None ⇒ 当前无 stub 占用，直接返回：
+    否则 try 内已卸载、finally 再卸一次会走移除分支，把刚恢复的真实模块
+    删掉，重新制造本函数要修的那个不一致（复审#3）。
+    """
+    global _REAL_PD
+    if _REAL_PD is None:
+        return
     import vane as _vane
-    if hasattr(_vane, "premium_data"):
+    real_mod, real_attr = _REAL_PD
+    _REAL_PD = None
+    if real_mod is not None:
+        sys.modules["vane.premium_data"] = real_mod
+    else:
+        sys.modules.pop("vane.premium_data", None)
+    if real_attr is not None:
+        setattr(_vane, "premium_data", real_attr)
+    elif hasattr(_vane, "premium_data"):
         delattr(_vane, "premium_data")
 
 
@@ -241,6 +283,7 @@ def test_production_failure_isolation():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
     orig_layer = PM._data_layer
+    orig_enrich = _stub_enrich()
     try:
         # 场景 1：数据层接缝缺失（模拟 premium_data 未交付）→ no_data_layer，旧榜照常
         PM._data_layer = lambda: None
@@ -258,6 +301,7 @@ def test_production_failure_isolation():
         assert rec2["A_top3"] == [] and rec2["B1_top3"]
     finally:
         PM._data_layer = orig_layer
+        PM._enrich_today_features = orig_enrich
         _uninstall_stub()
         _restore_paths(saved)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -269,6 +313,7 @@ def test_production_failure_isolation():
 def test_layer_isolation_and_screening_flag():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
+    orig_enrich = _stub_enrich()
     try:
         minute = _make_records(n_days=12, layer="minute20", seed=1)
         proxy = _make_records(n_days=12, layer="approx_open", seed=2)
@@ -287,6 +332,7 @@ def test_layer_isolation_and_screening_flag():
         train_p = PM._train_subset(proxy + minute, VALIDATION, "approx_open")
         assert all(r["layer"] == "approx_open" for r in train_p)
     finally:
+        PM._enrich_today_features = orig_enrich
         _uninstall_stub()
         _restore_paths(saved)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -322,6 +368,45 @@ def test_artifact_roundtrip_and_fallback():
     print("PASS artifact_roundtrip_and_fallback")
 
 
+# ---------- 8b. 版本不符的旧工件必须被拒（2026-12-02 复审 B-8） ----------
+
+def test_old_version_artifact_rejected():
+    """语义变更必须升版：版本不符的工件不得被判「可用」。
+
+    2026-12-02 复审 B-8：premium_model._sigmoid 从「把 logit 当概率裁剪」
+    改成真正的 sigmoid → 特征尺度从 ~[0.50,0.73] 变成 ~[0.05,0.95]，**语义
+    变了**。而 _artifact_ready 只查 version/features/coef 长度 → 版本号不变时
+    **旧工件会被判「可用」并在新语义下打分，静默错配**。
+
+    本用例钉住：① 现行版本号已升（不再是 premium-11-*）；② 旧版本号写的工件
+    一律被 _artifact_ready 拒掉；③ score_rows 对被拒工件不写分（回落 None）。
+    """
+    tmp = tempfile.mkdtemp()
+    saved = _patch_paths(tmp)
+    try:
+        recs = _make_records(n_days=12)
+        art = PM.fit(recs, VALIDATION, kind="P1", layer="minute20")
+        PM.save_artifact(art)
+        loaded = PM.load_artifact()
+        assert PM._artifact_ready(loaded)
+        assert loaded["version"] == VC.PREMIUM_VERSION
+        assert VC.PREMIUM_VERSION != "premium-11-ridge10", \
+            "sigmoid 语义变更后必须升版（旧工件会被错配打分）"
+
+        # 旧版本号的工件 → 必须被拒
+        stale = dict(art)
+        stale["version"] = "premium-11-ridge10"
+        assert not PM._artifact_ready(stale), "旧版本工件不得被判可用"
+
+        # 被拒工件 → score_rows 不写分（回落 None），不抛错
+        rows = PM.score_rows(_today_rows(), stale)
+        assert all(r.get("premium_score") is None for r in rows), rows
+    finally:
+        _restore_paths(saved)
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS old version artifact rejected")
+
+
 # ---------- 9. P2 截面去均值：y_mean 回加，分数有限 ----------
 
 def test_p2_demean_fit():
@@ -345,6 +430,7 @@ def test_p2_demean_fit():
 def test_shadow_csv_history_rebuild():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
+    orig_enrich = _stub_enrich()
     try:
         _install_stub({"minute20": _make_records(n_days=12)})
         d1 = dt.date(2026, 11, 19)
@@ -364,6 +450,7 @@ def test_shadow_csv_history_rebuild():
             rows2 = list(_csv.DictReader(f))
         assert len(rows2) == len(rows)
     finally:
+        PM._enrich_today_features = orig_enrich
         _uninstall_stub()
         _restore_paths(saved)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -418,6 +505,7 @@ def test_train_only_universe_arm():
 def test_sync_forward_ledger_isolation():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
+    orig_enrich = _stub_enrich()
     calls = []
 
     def sync_ok():
@@ -441,13 +529,120 @@ def test_sync_forward_ledger_isolation():
         rec3 = PM.daily_shadow(dt.date(2026, 11, 20), _today_rows(), None)
         assert "sync_forward_ledger" not in rec3["note"]
     finally:
+        PM._enrich_today_features = orig_enrich
         _uninstall_stub()
         _restore_paths(saved)
         shutil.rmtree(tmp, ignore_errors=True)
     print("PASS sync_forward_ledger_isolation")
 
 
+def test_stub_uninstall_restores_real_module():
+    """stub 卸载须原样还原真实模块对象，而非删除（复审#9）。
+
+    此前 _uninstall_stub 只 pop sys.modules + delattr：真实模块被丢弃，跨文件
+    共跑时 test_vane_premium_data 持有的 PD 与 sys.modules 不再同一，后续
+    import 触发重导入（重跑导入副作用、丢模块级状态）。现在安装时保存真实
+    模块、卸载时按原值还原（对象同一性）；同一用例内重复安装不覆盖已存真实件。
+    """
+    import vane as _vane
+    import vane.premium_data as real_pd          # 确保真实模块已导入
+
+    before_mod = sys.modules.get("vane.premium_data")
+    before_attr = getattr(_vane, "premium_data", None)
+    assert before_mod is real_pd, (before_mod, real_pd)
+    try:
+        stub = _install_stub({})
+        assert sys.modules["vane.premium_data"] is stub
+        assert _vane.premium_data is stub
+        # 重复安装（换 sync_fn）不得把上一个 stub 误当真实模块存下
+        stub2 = _install_stub({}, sync_fn=lambda: None)
+        assert sys.modules["vane.premium_data"] is stub2
+        _uninstall_stub()
+        assert sys.modules.get("vane.premium_data") is before_mod, \
+            "真实模块对象须原样还原（同一性）"
+        assert getattr(_vane, "premium_data", None) is before_attr
+        assert sys.modules["vane.premium_data"] is real_pd
+        # 幂等（复审#3）：无活动 stub 时再卸一次（try 已卸 + finally 再卸）
+        # 不得走移除分支删掉刚恢复的真实模块
+        _uninstall_stub()
+        assert sys.modules.get("vane.premium_data") is real_pd, \
+            "二次卸载须 no-op，不得删除已恢复的真实模块"
+        assert getattr(_vane, "premium_data", None) is before_attr
+    finally:
+        _uninstall_stub()
+    assert sys.modules.get("vane.premium_data") is real_pd
+    print("PASS stub uninstall restores real module")
+
+
+def test_conftest_teardown_restores_override():
+    """conftest 整树重定向夹具 teardown 须把 _override 复位为测试前原值（复审#9）。
+
+    此前 teardown 顺序颠倒（先 _override=prev_override 再 configure(...)）：
+    configure 内部 `_override = out_dir or None`，当测试前 _override 为 None
+    （纯净未下发态）时走 configure(prev_eff) 分支 → _override 被重置成
+    prev_eff 而非 None，进程级纯净态再也回不去。本测试直接驱动 conftest 夹具
+    生成器（setup→teardown），断言 teardown 后 _override 还原为 None。
+    """
+    import importlib.util
+    import inspect
+    from pathlib import Path
+
+    import outdir
+
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_cf_under_test", os.path.join(ROOT, "tests", "conftest.py"))
+        cf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cf)
+    except ImportError:
+        # conftest 顶层 import pytest；本文件还要能当脚本跑，没装 pytest 时跳过
+        print("SKIP conftest teardown（未装 pytest）")
+        return
+    fn = cf._redirect_runtime_dirs
+    # pytest.fixture 包装（8.4+/9 为 FixtureFunctionDefinition）→ 解包取生成器
+    while not inspect.isgeneratorfunction(fn):
+        nxt = getattr(fn, "__wrapped__", None) or getattr(fn, "_fixture_function", None)
+        if nxt is None or nxt is fn:
+            break
+        fn = nxt
+    assert inspect.isgeneratorfunction(fn), fn
+
+    prev_override, prev_eff = outdir._override, outdir.resolve(None)
+    tmp = tempfile.mkdtemp()
+    other = tempfile.mkdtemp()
+    try:
+        # 测试前的两种进程态都要覆盖：None（未下发纯净态）与非空（已下发别的树）
+        for pre in (None, other):
+            outdir._override = pre
+            pristine_eff = outdir.resolve(None)
+            gen = fn(Path(tmp), None)          # 夹具体未用 monkeypatch
+            next(gen)                          # setup → configure(tmp)
+            assert outdir._override == tmp, outdir._override
+            try:
+                next(gen)                      # teardown（finally 还原）
+            except StopIteration:
+                pass
+            assert outdir._override == pre, (pre, outdir._override)
+            assert outdir.resolve(None) == pristine_eff
+    finally:
+        # 还原顺序与夹具同口径：先 configure 再复位 _override，否则 configure
+        # 会把刚复位的 _override 覆盖成 prev_eff
+        outdir.configure(prev_eff)
+        outdir._override = prev_override
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(other, ignore_errors=True)
+    print("PASS conftest teardown restores override")
+
+
 def main():
+    # 运行目录隔离（2026-12-02 复审 B-1）：脚本入口此前**没有任何**输出目录
+    # 隔离——数据层会取交易日历，日历副本因而写进真实 out/（实测每次运行都
+    # 重写 out/trade_calendar.txt）。与 pytest 入口（tests/conftest.py）同源：
+    # 都走 outdir.configure 整树下发。
+    import tempfile
+
+    import outdir
+    outdir.configure(tempfile.mkdtemp(prefix="zc_premium_out_"))
     test_target_is_regression_not_promotion()
     test_purge_embargo_boundary()
     test_old_promo_and_finite_boundary()
@@ -456,11 +651,14 @@ def main():
     test_production_failure_isolation()
     test_layer_isolation_and_screening_flag()
     test_artifact_roundtrip_and_fallback()
+    test_old_version_artifact_rejected()
     test_p2_demean_fit()
     test_shadow_csv_history_rebuild()
     test_report_render_shadow_block()
     test_train_only_universe_arm()
     test_sync_forward_ledger_isolation()
+    test_stub_uninstall_restores_real_module()
+    test_conftest_teardown_restores_override()
     print("\npremium11 溢价影子模型测试全部通过")
 
 

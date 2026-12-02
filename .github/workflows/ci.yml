@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    # 项目只在 Windows + Python 3.11 上实测过（见 requirements.txt 头注释）。
+    # 文件原子替换、换行归一（fstore.write_text）都有平台差异，CI 就跟这个口径走。
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      # 离线子集：跳过标了 network 的用例（见 tests/conftest.py）。
+      # 绝大多数测试是离线合成数据，但 vane 的断板日换手补取、premium 影子模型的
+      # 数据层会真的打东财/新浪/akshare/baostock。GitHub runner 能出网，但 CI 不该
+      # 依赖外网可达性：接口慢一点就把 job 拖成分钟级，端口被限还会挂住。
+      # 本机跑全量就别设这个变量（python -m pytest -q）。
+      WSD_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        # 装全 requirements.txt 而不是只挑 numpy/pandas/scikit-learn：
+        # tests/test_logic.py::test_round3_kline_sources 会调用真的 _daily_sina
+        # （没装 akshare 它直接 ImportError），所以 akshare 是离线子集的硬依赖。
+        # 顺带让 CI 校验「克隆后按 requirements.txt 能装起来」这条主路径。
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          # ruff 钉死版本：浮动范围会让 CI 结果不可复现（同一份代码在不同周跑出
+          # 不同结论，排查时无从判断是代码变了还是 linter 变了）。0.17.1 是本机
+          # 实测全绿（ruff check . → All checks passed）的版本。
+          pip install "pytest>=8" "ruff==0.17.1"
+
+      - name: Ruff
+        run: python -m ruff check .
+
+      - name: Pytest (offline subset)
+        run: python -m pytest -q

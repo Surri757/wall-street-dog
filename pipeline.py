@@ -14,17 +14,19 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import importlib
+import json
 import os
 
 import pandas as pd
 
 import cache_store
+import clock
 import fstore
 import mood
 from analyzer import analyze_all
 from bars import drop_intraday_last
-from candidates import build_candidates
-from config import MAIN_BOARD_PREFIXES, MIN_BARS
+from candidates import EPS, build_candidates, limit_prices
+from config import EXCLUDE_ST, MAIN_BOARD_PREFIXES, MIN_BARS
 from data_source import (cache_is_valid, fetch_concept_boards, fetch_spot,
                          fetch_pool_extras, fill_industry_local)
 
@@ -34,21 +36,58 @@ _BYPASS_MODULES = (("紫阳", "ziyang", False),      # 自带 baostock 磁盘日
                    ("竞价采集", "auction", True))
 
 
-def sync_bypass_modules(trade_date: dt.date, calendar=None) -> None:
+def sync_bypass_modules(trade_date: dt.date, calendar=None,
+                         out_dir: str = "out") -> None:
     """旁路子包同步（报告渲染前）：紫阳甄选 → 情绪风向标 → 竞价采集。
 
     main 与 work 的**唯一挂点**：此前两个入口各手抄一份 try/except 清单，加一个
     模块就要改两处（work 曾因此漏挂 vane，风向标行在交互模式缺席）。逐个隔离：
     任一模块失败只打一行警告，不阻断主流程；「历史日期 / 盘中跳过」的守卫在
     各模块内部。入口层已拉过交易日历时转给接收方，免重复下载。
+
+    **失败必须留痕**（2026-12-02）：此前失败只写 stdout，交付物 report_latest.txt
+    里整个区块直接省略——读者分不清「今天没信号」与「模块挂了/数据缺了」。
+    现在写 out/sync_status.json，报告渲染层据此明示失败模块。
+
+    成败判定读**结构化状态**（复审#5）：vane/auction 用 SyncMsg（str 子类）
+    携带 ok/error 属性；此前任何正常返回都记 ok:true，模块用普通字符串报告
+    的失败（「风向标：…放弃」「竞价采集⚠…」）被记成成功。不解析字符串措辞。
     """
+    status = {"date": trade_date.isoformat(), "modules": {}}
     for tag, mod_name, wants_cal in _BYPASS_MODULES:
         try:
             mod = importlib.import_module(mod_name)
-            kw = {"calendar": calendar} if (wants_cal and calendar) else {}
-            print(mod.daily_sync(trade_date, **kw))
+            # 显式空日历也要下传（复审#5）：`if calendar` 会把 calendar=[] 当
+            # 「没给」丢掉，接收方重新取日历，把调用方已知的「日历不可用」
+            # 误记成成功。只有 None（未提供）才让接收方自取。
+            kw = {"calendar": calendar} if (wants_cal and calendar is not None) else {}
+            msg = mod.daily_sync(trade_date, **kw)
+            print(msg)
+            ok = bool(getattr(msg, "ok", True))
+            entry = {"ok": ok, "msg": str(msg)}
+            if not ok:
+                entry["error"] = str(getattr(msg, "error", None) or msg)
+            status["modules"][mod_name] = entry
         except Exception as e:                                 # noqa: BLE001
             print(f"[{tag}] 同步失败（{type(e).__name__}: {e}），主流程不受影响")
+            status["modules"][mod_name] = {
+                "ok": False, "error": f"{type(e).__name__}: {e}"}
+    try:
+        fstore.write_json(os.path.join(out_dir, "sync_status.json"), status)
+    except Exception as e:                                     # noqa: BLE001
+        print(f"  [提示] 旁路模块状态留痕写入失败（不影响本次报告）: {e}")
+
+
+def sync_status(out_dir: str, trade_date: dt.date) -> dict:
+    """读旁路模块同步状态（渲染层用；文件缺失/读坏/日期不符 → {}）。"""
+    try:
+        with open(os.path.join(out_dir, "sync_status.json"), encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(st, dict) or st.get("date") != trade_date.isoformat():
+        return {}
+    return st
 
 
 def seed_bars_from_prev(out_dir: str, trade_date: dt.date, calendar,
@@ -82,16 +121,21 @@ def seed_bars_from_prev(out_dir: str, trade_date: dt.date, calendar,
     return bars_cache
 
 
-def guard_intraday(trade_date: dt.date, calendar) -> None:
-    """阶段C保护：交易日 09:15~15:05 实时快照已是今日盘中数据，拒绝新拉（防 T-1 污染）。"""
+def guard_intraday(trade_date: dt.date, calendar, now=None) -> None:
+    """阶段C保护：交易日 09:15~15:05 实时快照已是今日盘中数据，拒绝新拉（防 T-1 污染）。
+
+    时钟走**北京时间**（clock.now_cn）：此前用宿主机本地钟，非北京时区（如 UTC
+    服务器）时整个守卫平移 8 小时——真盘中（北京时间 10:00）守卫**不触发**，
+    盘中快照被当收盘数据落盘，正是该守卫存在的目的。now 可注入（测试用）。
+    """
     from config import AFTER_CLOSE_BUFFER_MINUTES, INTRADAY_GUARD_START
-    today = dt.date.today()
+    now = clock.now_cn() if now is None else now
+    today = now.date()
     if trade_date >= today:
         return  # 当日盘中预览允许（cache_is_valid 会在收盘后自动作废重拉）
     trading_today = (today in calendar) if calendar else (today.weekday() < 5)
-    now = dt.datetime.now().time()
     if (trading_today
-            and dt.time(*INTRADAY_GUARD_START) <= now
+            and dt.time(*INTRADAY_GUARD_START) <= now.time()
             < dt.time(15, AFTER_CLOSE_BUFFER_MINUTES)):
         raise RuntimeError(
             f"盘中保护：当前处于交易时段（{INTRADAY_GUARD_START[0]:02d}:"
@@ -217,12 +261,40 @@ def doctor_check(spot, results, bars_cache, trade_date) -> list[str]:
                 warns.append(f"快照换手率中位数 {med:.4f} 异常（应≈0.01~0.1 小数口径）"
                              f"——疑似单位回归百分数，C维换手分会全错")
     # 2) 主板封板数 vs 池连板股数量级（防池格式漂移/快照半截）
+    #    封板判定走 trade_rules.limit_price（交易所式四舍五入到分）逐只判，
+    #    不用字面量 pct>=9.9：真·封板股在 1.00~2.00 元价位对应涨幅 <9.9%
+    #    （prev=1.03→涨停价1.13→9.7087%；prev=1.04→9.6154%），字面量会把
+    #    它们漏掉 → 假告警「主板快照封板 N 只 vs 池连板股 M 只」。项目纪律：
+    #    涨停价取整规则只此一份（trade_rules），不得复制。
     if spot is not None and results:
-        codes = spot["code"].astype(str)
-        mb = codes.str.startswith(MAIN_BOARD_PREFIXES)
-        sealed = int(((spot["pct"] >= 9.9) & mb).sum())
+        # 2026-12-02 复审 B-12：快照源**缺 prev_close 列**时，此前每行
+        # `r.get("prev_close")` 都拿到 None → 逐只 continue → sealed 恒 0
+        # → 误报「主板快照封板 0 只 vs 池连板股 M 只」。缺列 = **无法判定**，
+        # 不是「0 只」→ 跳过量级校验并给明确提示。
+        has_prev = "prev_close" in getattr(spot, "columns", [])
+        sealed = 0
+        if has_prev:
+            for r in spot.to_dict("records"):
+                code = str(r.get("code", "")).zfill(6)
+                if not code.startswith(MAIN_BOARD_PREFIXES):
+                    continue
+                name = str(r.get("name", ""))
+                if EXCLUDE_ST and "ST" in name.upper():
+                    continue
+                pc, cl = r.get("prev_close"), r.get("close")
+                if pc is None or cl is None or pc != pc or cl != cl:
+                    continue
+                pc, cl = float(pc), float(cl)
+                if pc <= 0 or cl <= 0:
+                    continue
+                limit_up, _ = limit_prices(pc, name)
+                if cl >= limit_up - EPS:
+                    sealed += 1
         pool_n = sum(1 for r in results if int(r.get("lianban") or 0) > 0)
-        if sealed or pool_n:
+        if not has_prev:
+            warns.append("快照缺 prev_close 列 → 主板封板数无法判定"
+                         "（已跳过「封板数 vs 池连板股」量级校验；非 0 只告警）")
+        elif sealed or pool_n:
             if not (pool_n and 0.3 < sealed / pool_n < 3.3):
                 warns.append(f"主板快照封板 {sealed} 只 vs 池连板股 {pool_n} 只"
                              f"——疑似池接口格式漂移或快照不完整")
@@ -296,6 +368,10 @@ def _run_day(trade_date: dt.date, latest: dt.date, out_dir: str, workers: int,
     bars_cache = seed_bars_from_prev(out_dir, trade_date, calendar, bars_cache)
 
     spot = acquire_spot(trade_date, latest, out_dir, refresh, calendar)
+    # 缺行快照（partial）不落缓存，其结果也不得提交（复审#1）：partial 不写 spot
+    # 分片，若照常 save_result 会继承旧 spot_gen → 「新结果 + 旧快照 + 新时间戳」
+    # 的有效缓存；首次运行则写出无 spot_gen 的纯结果缓存，下次直接命中不自愈。
+    spot_partial = bool(getattr(spot, "attrs", {}).get("partial"))
     if spot is None and trade_date < latest:
         cands, extras = fetch_history_pool_candidates(trade_date)
         ctx = {}
@@ -316,9 +392,13 @@ def _run_day(trade_date: dt.date, latest: dt.date, out_dir: str, workers: int,
                                    bars_cache=bars_cache)
     print(f"分析完成: 成功 {len(results)} 只，跳过 {len(skipped)} 只"
           f"（日K失败/上市不足{MIN_BARS}根K线）")
-    cache_store.save_result(out_dir, trade_date, results, skipped, cands,
-                            bars=bars_cache, ctx=ctx)
-    print(f"  [缓存] 完整结果与日K bars 已存入滚动缓存: {trade_date}")
+    if spot_partial:
+        print("  [缓存⚠] 本次快照缺行（partial）：结果与日K不落缓存，"
+              "下次运行重拉重算（上一次已提交的好缓存原样保留）")
+    else:
+        cache_store.save_result(out_dir, trade_date, results, skipped, cands,
+                                bars=bars_cache, ctx=ctx)
+        print(f"  [缓存] 完整结果与日K bars 已存入滚动缓存: {trade_date}")
     for w in doctor_check(spot, results, bars_cache, trade_date):
         print(f"  [体检⚠] {w}")
     return results, skipped, cands, ctx
@@ -363,7 +443,7 @@ def _run_child_quiet(script: str, args: list[str], tag: str, timeout: int) -> No
     print(f"  [{tag}] " + (tail[-1].strip() if tail else "完成（子进程无输出）"))
 
 
-def run_research_update_quiet() -> None:
+def run_research_update_quiet(out_dir: str = "out") -> None:
     """静默滚动研究缓存（research_scan --update，约1-3分钟）。
 
     可选步骤：main --with-research 或环境变量 WORK_WITH_RESEARCH=1 时触发；
@@ -372,12 +452,13 @@ def run_research_update_quiet() -> None:
     延伸，不再把研究窗口重裁到运行当日——此前那句「跑之前先留当天快照」的
     警告已过期（旧实现会滑动窗口、让历史事件蒸发）。
     """
-    _run_child_quiet("research_scan.py", ["--update"], "研究缓存", 1800)
+    _run_child_quiet("research_scan.py", ["--update", "--out", out_dir],
+                      "研究缓存", 1800)
 
 
-def run_calibrate_quiet() -> None:
+def run_calibrate_quiet(out_dir: str = "out") -> None:
     """静默链跑 calibrate.py（前向数据/分数桶滚动），尾部打印一行摘要。
 
     入口层（main/work）在报告生成后调用——用户每天只需一个动作，研究侧数据自动滚动。
     """
-    _run_child_quiet("calibrate.py", [], "校准", 600)
+    _run_child_quiet("calibrate.py", ["--out", out_dir], "校准", 600)

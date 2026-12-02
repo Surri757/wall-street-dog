@@ -1,6 +1,12 @@
 # -*- coding: utf-8 -*-
 """全局参数配置。改口径先改这里。工具专注一条线路：二板定龙头（2连板晋级）。"""
 
+# 时段常量归口到零依赖叶子模块 clock（北京时间）：主工程此前用裸
+# dt.datetime.now() 做盘中/收盘守卫，宿主机非北京时区时整体平移 8 小时。
+# 这里转出同名常量保持既有 import 路径可用（不破坏下游 import config 的写法）。
+from clock import (AFTER_CLOSE_BUFFER_MINUTES,  # noqa: F401  (转出，见下)
+                  INTRADAY_GUARD_START)       # noqa: F401  (转出，见下)
+
 # ---------- 筛选口径 ----------
 AMP_THRESHOLD = 7.0     # 振幅阈值（%）；振幅池仅供情绪速览统计，不参与二板判定
 MIN_BARS = 15           # 日K下限：二板判定只需近12根（连板近似）+3根（高开口径）
@@ -175,8 +181,22 @@ WATCHLIST_SHOW = 5
 ROLLING_DAYS = 3       # 数据滚动窗口：只保留最近 N 个交易日（周末悬停、跨周期自动清理）
 
 # 收盘后 N 分钟起，当天行情视为已收盘可用（15:00 收盘，留缓冲）
-AFTER_CLOSE_BUFFER_MINUTES = 5
+# → 常量已归口 clock.AFTER_CLOSE_BUFFER_MINUTES（本文件顶部转出）
 
 # 盘中保护：交易日该时段内实时快照已是今日盘中数据，禁止新拉（防止把今日
 # 盘中数据存成 T-1 的收盘快照）；已有缓存不受影响，可正常查看
-INTRADAY_GUARD_START = (9, 15)
+# → 常量已归口 clock.INTRADAY_GUARD_START（本文件顶部转出）
+
+# ---------- calib 维度区分度分析的 p 值自由度口径（开关，默认沿用旧口径） ----
+# 事实：calib 与 auction 此前**各算各的**——
+#   calib/features.py  two_sided_p(t)             → 正态近似（df=None）
+#   auction/__init__.py two_sided_p(t, df=days-1)  → Student-t
+# 正态近似在簇数少时偏乐观：df=22 时 p 低估约 12~37%，df=7 时低估 30~67%；
+# 在 q<0.10 的过线门下，t=1.6449 / 1.7171 会被误打 ★（★ 数与既有判读结论
+# 会变）。**但这是有意保留的旧口径，不是单纯漏改**：
+#   - calib/features.py 的报告脚注已披露「p 值为正态近似，簇数<30 时偏乐观」；
+#   - calib/stats.py 明确「不传 df 时与旧版逐位一致（既有判读口径不变）」。
+# 因此默认保持旧口径（False），切换与否由使用者决定；True 时与 auction 同口径。
+# 切换会改变 ★ 的数量与既有判读结论，切换前请重跑 calibrate 并复核结论。
+CALIB_PVALUE_DF = False        # True → Student-t（df=配对日−1）；False → 正态近似
+CALIB_PVALUE_DF_MIN_DAYS = 2   # 配对日少于该值不给 df（自由度不足，退回正态近似）

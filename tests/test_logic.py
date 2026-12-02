@@ -27,6 +27,50 @@ import second_board
 import shutil
 
 
+def _network(fn):
+    """标记「需要外网」的用例：WSD_OFFLINE=1 时由 tests/conftest.py 跳过。
+
+    不直接写 @pytest.mark.network：本文件还要能当脚本直接跑
+    （python tests/test_logic.py，README 记的自检命令），顶层 import pytest
+    会让没装 pytest 的环境直接 ImportError。收集期 pytest 一定已在 sys.modules
+    里（就是它自己在导入本模块），脚本模式则没有——按这个判，两种入口都不炸。
+    """
+    if "pytest" in sys.modules:
+        import pytest
+        return pytest.mark.network(fn)
+    return fn
+
+
+def _tmp_turnover_dir(fn):
+    """把 vane.config.TURNOVER_DIR 重定向到临时目录（测试不得写真实运行目录）。
+
+    2026-12-01：test_vane_scan_pipeline / test_vane_turn_gate 经
+    _turn_stats → daily_turnover → record() 把**假换手率**（500.0 等）写进真实
+    运行目录 out/research/vane/turnover/*.csv —— 真实复盘读到假换手（如
+    600004 某日 500%）。out/ 是 gitignore 的运行时目录，但里面的 600001~600008 /
+    300006 行可判定 100% 是测试产物。
+
+    装饰器形态：finally 必还原（异常路径也还原），且不改动用例体。
+    """
+    def wrapper(*args, **kwargs):
+        import shutil
+        import tempfile
+
+        import vane.config as VC
+        tmp = tempfile.mkdtemp(prefix="zc_turnover_")
+        keep = VC.TURNOVER_DIR
+        VC.TURNOVER_DIR = tmp
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            VC.TURNOVER_DIR = keep
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
 def test_main_board():
     for c in ["600000", "601398", "603288", "605117", "000001", "002594", "003816"]:
         assert scr.is_main_board(c), c
@@ -83,12 +127,21 @@ def test_cache_is_valid():
 
     回归点：盘中作废判定此前包在 trade_date == today 里——前一天 14:xx 的
     盘中快照过了零点就被永久判成收盘数据。
+
+    时间戳按**北京时间**构造：is_intraday_cache 用北京时间换算 epoch
+    （此前按宿主机本地时区，非 CST 机器上判定整体平移 8 小时）。
+    这里若用 dt.datetime.combine(...) 不带 tzinfo，转 epoch 时走的是**宿主机
+    本地时区**——本机恰好是 UTC+8（等同北京）所以看不出，换一台 UTC 机器
+    就会把「盘中 14:00」算成「北京 22:00」（已在收盘缓冲之后）而断言失败。
     """
     V = cache_store.CACHE_VERSION
     today = dt.date.today()
     yday = today - dt.timedelta(days=1)
-    close_ts = dt.datetime.combine(today, dt.time(15, 30)).timestamp()   # 收盘缓冲后
-    noon_ts = dt.datetime.combine(today, dt.time(14, 0)).timestamp()     # 盘中
+    import clock as _clock
+    _tz = _clock.cn_tz()
+    assert _tz is not None, "缺 tzdata → 北京时间换算不可用"
+    close_ts = dt.datetime.combine(today, dt.time(15, 30), _tz).timestamp()   # 收盘缓冲后
+    noon_ts = dt.datetime.combine(today, dt.time(14, 0), _tz).timestamp()     # 盘中
 
     def mk(date, ts, version=V):
         return {"date": date, "ts": ts, "version": version}
@@ -99,7 +152,7 @@ def test_cache_is_valid():
     assert not data_source.cache_is_valid(mk(today, close_ts, V - 1), today)  # 旧版本
     assert not data_source.cache_is_valid(mk(today, 0), today)           # 无时间戳
     # 复盘日盘中写的缓存一律作废：与今天几号、现在几点都无关
-    y_noon = dt.datetime.combine(yday, dt.time(14, 0)).timestamp()
+    y_noon = dt.datetime.combine(yday, dt.time(14, 0), _tz).timestamp()
     assert not data_source.cache_is_valid(mk(today, noon_ts), today)
     assert not data_source.cache_is_valid(mk(yday, y_noon), yday)        # 过零点后仍作废
     assert cache_store.is_intraday_cache(mk(yday, y_noon), yday)
@@ -134,15 +187,22 @@ def test_cache_store():
     got = cache_store.load(tmp, d[20])
     assert got["spot"] is not None and got["results"]
 
+    # v28 起缓存按部件分文件（<date>.pkl 元数据+结果 / .spot.pkl 快照 /
+    # .bars.pkl 日K）：prune 必须把同一交易日的三个文件一起清掉
+    def _days(directory):
+        return sorted({f.split(".")[0] for f in os.listdir(directory)})
+
     # 周四(20)：窗口=[二,三,四]，周一滑出清除
     cache_store.prune(tmp, cal, d[20], keep=3)
     files = sorted(os.listdir(os.path.join(tmp, "cache")))
-    assert files == ["20260818.pkl", "20260819.pkl", "20260820.pkl"], files
+    assert _days(os.path.join(tmp, "cache")) == ["20260818", "20260819",
+                                                 "20260820"], files
+    assert "20260817.spot.pkl" not in files and "20260817.pkl" not in files
 
     # 周五(21)收盘后：窗口=周三/四/五，周一周二滑出清除
     cache_store.prune(tmp, cal, d[21], keep=3)
     files = sorted(os.listdir(os.path.join(tmp, "cache")))
-    assert files == ["20260819.pkl", "20260820.pkl"], files
+    assert _days(os.path.join(tmp, "cache")) == ["20260819", "20260820"], files
 
     # 下周一(24)：清空上一轮
     cache_store.prune(tmp, cal, d[24], keep=3)
@@ -779,9 +839,17 @@ def test_calibrate_features():
 
     # pool_raw 进程内记忆化：同 (kind,date) 二次调用不再发请求
     # （某日首次落存档时会用新连接多取一次做独立观测，所以每个新日期是 2 次请求）
+    import tempfile
+
     import datasources.pools as pools_mod
     calls = {"n": 0}
     orig_http = pools_mod._http_get_json
+    # 存档目录重定向到临时目录：本用例的假池不能落进真实的 out/archive/pools。
+    # 一旦落进去，「首次落存档要多取一次做独立观测」的前提就不成立（存档里已有
+    # 该日 → 只发 1 次请求），用例第二次跑必红，还顺手污染了本机真实存档。
+    orig_archive = pools_mod.POOL_ARCHIVE
+    tmp_archive = tempfile.mkdtemp(prefix="pool_archive_")
+    pools_mod.POOL_ARCHIVE = tmp_archive
 
     def fake_http(url, params, referer, timeout=6, retries=None, fresh=False):
         calls["n"] += 1
@@ -800,6 +868,8 @@ def test_calibrate_features():
     finally:
         pools_mod._http_get_json = orig_http
         pools_mod._POOL_MEMO.clear()
+        pools_mod.POOL_ARCHIVE = orig_archive
+        shutil.rmtree(tmp_archive, ignore_errors=True)
     print("PASS calibrate features")
 
 
@@ -1273,6 +1343,9 @@ def test_no_lookahead_fields():
         # config.EXPECT
         "prereg", "current", "verdict", "fill_rate", "median", "t", "rule_split",
         "days", "net", "fillable_rate",                    # bucket_stats.json
+        # 旁路模块同步状态（out/sync_status.json，本轮运行状态、非行情）：
+        # modules=模块名→{ok,msg,error}；不参与任何选股判定
+        "modules", "ok", "msg", "error",
     }
     TARGETS = {"board_rules.py": None, "second_board.py": None,
                "report.py": None, "ledger.py": None}
@@ -1494,6 +1567,81 @@ def test_em_spot_units():
     assert abs(float(r["pct"]) - 2.04) < 1e-9             # 百分数保持
     assert str(r["code"]) == "600000"
     print("PASS em spot units")
+
+
+def test_spot_fallback_chain():
+    """快照两级降级链每级都可独立验证（2026-12-01 修复）。
+
+    新浪这一级此前借道 akshare 私有模块 `akshare.utils.demjson`——该模块在
+    akshare 1.20.16 已被移除 → 实测抛「新浪快照依赖不可用: cannot import name
+    'demjson' from 'akshare.utils'」，两级降级链实际只剩东财一级；东财不可达时
+    fetch_spot 返回 None → pipeline 抛「快照获取失败」，整日复盘中止。
+
+    本测试：① 新浪级端点/参数本地自带（不再依赖 akshare 私有 API）；
+    ② 假响应驱动新浪级，验证列与单位口径；③ 东财级抛错时降级链自动走到新浪。
+    """
+    from pathlib import Path
+
+    import requests
+
+    import datasources.spot as SP
+
+    # ① 模块里没有任何 akshare 导入语句（端点/参数本地自带）
+    src = Path(SP.__file__).read_text(encoding="utf-8")
+    import re as _re
+    assert not _re.search(r"^\s*(?:from|import)\s+akshare", src, _re.M), \
+        "新浪级仍在依赖 akshare（私有 API 在 1.20.16 已移除）"
+
+    rows_data = [{"symbol": f"sh60{i:04d}", "name": f"票{i}",
+                  "trade": "10.00", "settlement": "9.90", "open": "9.95",
+                  "high": "10.10", "low": "9.80", "changepercent": "1.01",
+                  "amount": "12345", "volume": "100000",
+                  "turnoverratio": "2.53"} for i in range(120)]
+    calls: list = []
+
+    class _Resp:
+        def __init__(self, text):
+            self.text = text
+
+    def _fake_get(url, params=None, headers=None, timeout=None):
+        calls.append((url, params))
+        if "getHQNodeStockCount" in url:
+            return _Resp(str(len(rows_data)))
+        page = int((params or {}).get("page", "1"))
+        num = int((params or {}).get("num", "80"))
+        chunk = rows_data[(page - 1) * num:(page - 1) * num + num]
+        return _Resp(json.dumps(chunk))
+
+    import datasources.http as HTTP
+    real_get = requests.get
+    real_em = SP._spot_em_direct
+    real_guard = HTTP.assert_public_url
+    try:
+        # ② 新浪级自足：假响应即可跑通（若仍依赖 demjson，这里会直接炸）
+        requests.get = _fake_get
+        # 出站守卫打桩：本用例不联网，不该触发 DNS 解析
+        HTTP.assert_public_url = lambda url: None
+        df = SP._spot_sina()
+        assert len(df) == 120
+        assert set(df["code"]) == {f"60{i:04d}" for i in range(120)}
+        # 单位契约：volume 股→手、turnoverratio 百分数→小数、pct 百分数
+        assert abs(float(df.iloc[0]["volume"]) - 1000.0) < 1e-9
+        assert abs(float(df.iloc[0]["turnover"]) - 0.0253) < 1e-12
+        assert abs(float(df.iloc[0]["pct"]) - 1.01) < 1e-9
+        assert calls[0][0] == SP.SINA_COUNT_URL
+
+        # ③ 东财级抛错 → 降级链自动走到新浪级（不再整链失败）
+        def _em_boom():
+            raise ConnectionError("东财各主机均不可达")
+
+        SP._spot_em_direct = _em_boom
+        got = SP.fetch_spot(trade_date=None, cache_dir=None, live=True)
+        assert got is not None and len(got) == 120, got
+    finally:
+        requests.get = real_get
+        SP._spot_em_direct = real_em
+        HTTP.assert_public_url = real_guard
+    print("PASS spot fallback chain")
 
 
 def test_watch_tier():
@@ -1751,9 +1899,16 @@ def test_doctor():
     """数据体检：量纲回归/数量级漂移/K线口径/量比分布四类告警 + 健康样本零告警。"""
     d = dt.date(2025, 6, 10)
     n = 300
+    # 封板判定改走 trade_rules.limit_price（交易所式四舍五入到分）逐只判，
+    # 需要昨收：真实快照恒有 prev_close（东财 f18 / 新浪 settlement），此前
+    # 夹具缺该列，只能用 pct 近似 → 字面量 pct>=9.9 会漏掉低价位真封板股
     spot = pd.DataFrame({"code": ["600000"] * n, "pct": [1.0] * n,
-                         "close": [10.0] * n, "turnover": [0.02] * n})
+                         "close": [10.0] * n, "turnover": [0.02] * n,
+                         "name": ["测试股"] * n,
+                         "prev_close": [10.0 / 1.01] * n})
     spot.loc[spot.index[:40], "pct"] = 10.0        # 40 只主板封板
+    # 封板：昨收 10/1.1 → 交易所涨停价 10.00 == 收盘价
+    spot.loc[spot.index[:40], "prev_close"] = 10.0 / 1.1
     results = ([{"code": "600000", "lianban": 2, "vol_ratio": 1.0}] * 40
                + [{"code": "600001", "lianban": 0, "vol_ratio": 0.6}] * 60)
     bars = {"600000": pd.DataFrame(
@@ -1765,8 +1920,10 @@ def test_doctor():
     assert pipeline.doctor_check(spot, results, stale, d) == []
     assert any("换手率" in w for w in
                pipeline.doctor_check(spot.assign(turnover=2.5), results, bars, d))
+    # 全员不封板：昨收同步下调（收盘不再等于涨停价）
+    flat = spot.assign(pct=1.0, prev_close=spot["close"] / 1.01)
     assert any("封板" in w for w in
-               pipeline.doctor_check(spot.assign(pct=1.0), results, bars, d))
+               pipeline.doctor_check(flat, results, bars, d))
     assert any("不一致" in w for w in pipeline.doctor_check(
         spot, results, {"600000": pd.DataFrame(
             {"date": [dt.date(2025, 6, 9), d], "close": [9.0, 12.0]})}, d))
@@ -1807,6 +1964,148 @@ def test_limit_price_matches_exchange():
     assert all(limit_prices(p, name) == (tr.limit_price(p), tr.limit_down_price(p))
                for p in (10.0, 17.15, 2.65, 33.05, 64.85))
     print("PASS limit price matches exchange")
+
+
+def test_ziyang_limit_price_matches_trade_rules():
+    """紫阳执行口径的涨停价/触发价必须走 trade_rules 的唯一实现（2026-12-01 修复）。
+
+    ziyang/ledger.py 此前在 _fill_exec 里自算 round(prev*1.10, 2) 与
+    round(prev*1.05, 2)：浮点直算 + Python round 的银行家舍入，在**昨收尾数
+    5 分**的价位上与交易所口径分叉——0.01~999.99 元网格上 1231 个涨停价
+    （1.231%）、1253 个触发价（1.253%）不符，且**全部偏低一分**
+    （如 2.05 → 交易所 2.26，旧口径算 2.25）。
+
+    后果（EXEC 主指标）：一字判定用 limit-0.001，真实可成交的「准一字」开盘
+    （开在 2.25 而真涨停价是 2.26）被误判为「一字买不进」→ exec_oo 置空 →
+    系统性少计可成交交易，污染 exec_oo / exec_brk5。
+
+    本测试在**整张价位网格**上强制两口径逐点恒等（一次性钉死该类回归），
+    并对每一个受影响的价位做端到端行为断言（真涨停价判一字、真涨停价下方
+    一分必须判可成交）。
+    """
+    import trade_rules as tr
+    import ziyang.ledger as ZL
+
+    # ── 1) 网格恒等：0.01~999.99 元（主板全部价位）× 涨停 / +5% 触发两档 ──
+    for c in range(1, 100000):
+        prev = c / 100.0
+        assert ZL._limit_price_up(prev) == tr.limit_price(prev), prev
+        assert ZL._trigger_price_up5(prev) == tr.limit_price(prev, 0.05), prev
+
+    # ── 2) 旧实现的偏差规模（回归哨兵）：全部低一分，且集中在尾数 5 分 ──
+    old_bad_up = [c / 100.0 for c in range(1, 100000)
+                  if round(c / 100.0 * 1.10, 2) != tr.limit_price(c / 100.0)]
+    old_bad_trig = [c / 100.0 for c in range(1, 100000)
+                    if round(c / 100.0 * 1.05, 2) != tr.limit_price(c / 100.0, 0.05)]
+    assert len(old_bad_up) == 1231 and len(old_bad_trig) == 1253, (
+        len(old_bad_up), len(old_bad_trig))
+    assert all(abs(tr.limit_price(p) - (round(p * 1.10, 2) + 0.01)) < 1e-9
+               for p in old_bad_up)
+    assert all(abs(tr.limit_price(p, 0.05) - (round(p * 1.05, 2) + 0.01)) < 1e-9
+               for p in old_bad_trig)
+    assert tr.limit_price(2.05) == 2.26 and round(2.05 * 1.10, 2) == 2.25
+
+    # ── 3) _fill_exec 真的走统一口径（打桩验证调用发生，防止有人再内联自算）──
+    seen = []
+    real_lp = ZL.limit_price
+    ZL.limit_price = lambda p, ratio=0.10: (
+        seen.append((p, ratio)), real_lp(p, ratio))[1]
+    try:
+        bars = pd.DataFrame({"date": ["2026-11-23", "2026-11-24", "2026-11-25"],
+                             "open": [2.05, 2.20, 2.30],
+                             "high": [2.05, 2.26, 2.30],
+                             "close": [2.05, 2.20, 2.30]})
+        ZL._fill_exec({"verify_date": "2026-11-24"}, bars)
+    finally:
+        ZL.limit_price = real_lp
+    assert seen == [(2.05, 0.10), (2.05, 0.05)], seen
+
+    # ── 4) 端到端行为：对每个受影响价位，真涨停价判一字、下一分必须判可成交 ──
+    def _run(prev, open_px):
+        r = {"verify_date": "2026-11-24"}
+        b = pd.DataFrame({"date": ["2026-11-23", "2026-11-24", "2026-11-25"],
+                          "open": [prev, open_px, open_px],
+                          "high": [prev, open_px, open_px],
+                          "close": [prev, open_px, open_px]})
+        ZL._fill_exec(r, b)
+        return r
+
+    for prev in old_bad_up:
+        limit = tr.limit_price(prev)
+        # 真涨停价开盘 → 一字，买不进
+        r = _run(prev, limit)
+        assert r["exec_flag"].split("|")[0] == "一字", (prev, limit, r)
+        assert r["exec_oo"] == "", (prev, limit, r)
+        # 低一分开盘 → 真可成交，绝不能被判成「一字买不进」（旧口径在此误判）
+        r = _run(prev, round(prev * 1.10, 2))
+        assert r["exec_flag"].split("|")[0] != "一字", (prev, limit, r)
+        assert r["exec_oo"] != "", (prev, limit, r)
+
+    # ── 5) 同类分叉的其余三处（2026-12-01 一并修）必须同口径 ──
+    #   ① ziyang/poolmodel.py 的「一字剔除」（训练样本筛选）
+    #   ② ziyang/scorer.py 的 `_yizi` 一字掩码（训练样本对称化）
+    #   ③ report.py 的「冲5%≈X / 冲+5%≈X」展示（与判定口径必须一致）
+    import report as rpt
+    import ziyang.poolmodel as ZPM
+    import ziyang.scorer as ZS
+    for c in range(1, 100000):
+        prev = c / 100.0
+        assert rpt._up5_price(prev) == tr.limit_price(prev, 0.05), prev
+        # 池模型一字剔除：真涨停价 → 一字
+        assert ZPM._is_one_word_open(prev, tr.limit_price(prev)) is True, prev
+    # 受影响价位上：低一分开盘（真可成交）绝不能被判成「一字剔除」
+    for prev in old_bad_up:
+        assert ZPM._is_one_word_open(prev, round(prev * 1.10, 2)) is False, prev
+    # 展示口径：受影响价位上「冲+5%」必须等于判定口径（旧口径低一分）
+    p5 = old_bad_trig[0]
+    assert abs(rpt._up5_price(p5) - (round(p5 * 1.05, 2) + 0.01)) < 1e-9, p5
+    # scorer 的一字掩码同样走 limit_price（不内联自算）
+    assert ZS.limit_price is tr.limit_price
+
+    # ── 6) 全仓守卫：生产代码里不得再出现「裸比例算价」（ast 扫，忽略注释/docstring）──
+    hits = _bare_price_multipliers()
+    assert not hits, hits
+    print("PASS ziyang limit price matches trade rules")
+
+
+def _bare_price_multipliers() -> list[str]:
+    """生产代码里「用裸比例算价」的位置（ast 扫，忽略注释与 docstring）。
+
+    涨跌停/触发价必须走 trade_rules.limit_price（整数分四舍五入的唯一实现）；
+    裸算 close*1.10 / *1.05 在昨收尾数 5 分的价位上低一分，判定与展示口径
+    与交易所在差一分（2026-12-01 修复了 4 处）。
+
+    已核对的非价格用途：ziyang/scorer.py 的 squad20 情绪系数（1.10 × 因子）。
+    """
+    import ast
+    import pathlib
+
+    root = pathlib.Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    hits: list[str] = []
+    for p in sorted(root.rglob("*.py")):
+        rel = p.relative_to(root).as_posix()
+        # .venv：第三方源码不在本仓口径内（复审#16：误报 + 拖慢自检）
+        if rel.startswith(("tests/", "out/", ".git/", ".venv/", "venv/")):
+            continue
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult)):
+                continue
+            for side in (node.left, node.right):
+                if not (isinstance(side, ast.Constant)
+                        and isinstance(side.value, float)
+                        and round(side.value, 2) in (1.05, 1.1, 0.9, 0.95)):
+                    continue
+                ctx = lines[node.lineno - 1] if node.lineno <= len(lines) else ""
+                if "squad20" in ctx:        # 情绪系数，非价格（已核对）
+                    continue
+                hits.append(f"{rel}:{node.lineno}: {ctx.strip()}")
+    return hits
 
 
 def test_calib_facade():
@@ -1868,6 +2167,84 @@ def test_forward_safe_write():
     assert len(got2) == len(big_old), "拒写时旧文件必须原样保留"
     shutil.rmtree(tmp, ignore_errors=True)
     print("PASS forward safe write")
+
+
+def test_calib_nodata_row_kept():
+    """calib：nodata 行不得被静默删除（2026-12-01 修复）。
+
+    某行被判定 stale → 触发重拉 → 若重拉时该信号日尚未产生后续交易日，
+    fetch_forward 返回 "nodata" → cli 只 pending += 1，**不写回 rows 也不进
+    failed_keys** → _safe_write_forward 的 out = rows + carry 中该行彻底消失。
+    _forward.csv 是 calib 全部下游统计的唯一输入；「旧行保底回写」护栏
+    （自称防最高风险的数据丢失路径）恰好漏掉这一类。
+    """
+    import tempfile
+
+    import calib.cli
+
+    tmp = tempfile.mkdtemp()
+    try:
+        arc = os.path.join(tmp, "archive")
+        os.makedirs(arc, exist_ok=True)
+        fwd_path = os.path.join(arc, "_forward.csv")
+        pd.DataFrame([
+            {"code": "600001", "name": "甲", "trade_date": "2026-08-10",
+             "board_score": 72, "close": 10.0, "weekday": "周一"},
+            {"code": "600002", "name": "乙", "trade_date": "2026-08-11",
+             "board_score": 55, "close": 20.0, "weekday": "周二"},
+        ]).to_csv(os.path.join(arc, "signals_20260810.csv"), index=False,
+                  encoding="utf-8-sig")
+        # 旧 _forward.csv：600001 的行键齐全（走缓存）；600002 的行缺 max3_pct
+        # （stale → 本次重拉 → nodata）
+        old = pd.DataFrame([
+            {"code": "600001", "date": "2026-08-10", "board_score": 72,
+             "close": 10.0, "next_open_pct": 1.0, "next_close_pct": 2.0,
+             "max3_pct": 3.0, "promoted": 1, "one_word": 0, "fillable": 1,
+             "tradable_ret": 0.65, "net_ret": 0.5},
+            {"code": "600002", "date": "2026-08-11", "board_score": 55,
+             "close": 20.0, "next_open_pct": 2.0, "next_close_pct": 3.0,
+             "promoted": 0, "one_word": 0, "fillable": 1,
+             "tradable_ret": 1.65, "net_ret": 1.5},
+        ])
+        old.to_csv(fwd_path, index=False, encoding="utf-8-sig")
+
+        m = {"next_open_pct": 1.0, "next_close_pct": 2.0, "max3_pct": 3.0,
+             "promoted": 1, "one_word": 0, "fillable": 1,
+             "tradable_ret": 0.65, "net_ret": 0.5}
+        real_fetch = calib.cli.fetch_forward
+
+        def _fake_fetch(code, signal_date, base_close, cache):
+            if code == "600002":
+                return "nodata", None      # 信号日刚过、次日还没到
+            return "ok", dict(m)
+
+        calib.cli.fetch_forward = _fake_fetch
+        argv = sys.argv
+        sys.argv = ["calib", "--out", tmp]
+        try:
+            calib.cli.main()
+        finally:
+            sys.argv = argv
+            calib.cli.fetch_forward = real_fetch
+
+        got = pd.read_csv(fwd_path, dtype={"code": str})
+        keys = set(zip(got["code"], got["date"]))
+        assert ("600002", "2026-08-11") in keys, \
+            f"nodata 行被静默删除：{keys}"
+        assert ("600001", "2026-08-10") in keys, keys
+
+        # 单测层：carry_keys 里的旧行必须原样回写（与 failed_keys 同权）
+        carry_path = os.path.join(tmp, "_forward_carry.csv")
+        old.to_csv(carry_path, index=False, encoding="utf-8-sig")
+        assert calib.cli._safe_write_forward(
+            carry_path, [{"code": "600001", "date": "2026-08-10"}], old,
+            set(), {("600002", "2026-08-11")})
+        got2 = pd.read_csv(carry_path, dtype={"code": str})
+        assert set(zip(got2["code"], got2["date"])) == {
+            ("600001", "2026-08-10"), ("600002", "2026-08-11")}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS calib nodata row kept")
 
 
 def test_research_scan_window_and_lianban():
@@ -2068,8 +2445,14 @@ def test_watchlist_unified_score():
     pos = [body.find(c) for c in ("600100", "600200", "600300")]
     assert all(p > 0 for p in pos) and pos == sorted(pos), pos
     assert "90分" in body and "82分" in body and "76分" in body
+    # 断言比对**去 ANSI 后的正文**：termstyle 的开关取自 sys.stdout.isatty()，
+    # Git Bash 的 /dev/null 对原生 Windows Python 报 isatty()=True → 渲染文本带
+    # ANSI 码，"[龙头]" 这样的字面量不再是子串（脚本入口曾因此退出 1）。
+    # 只增强不放宽：断言的语义仍是「三个模式标签都渲染出来了」。
+    import termstyle as _ts
+    body_plain = _ts.strip_ansi(body)
     for tag in ("[龙头]", "[打板]", "[+5%盯盘]"):
-        assert tag in body, tag
+        assert tag in body_plain, tag
     # 难成交龙头可买性降档：84分龙头准一字 → 84×0.7+12 = 71，排在打板票之后
     board2 = [mk("600110", "难丁", 84, vr=0.65, lb=2,
                  note="题材:X │ 首板:实体 │ 二板:准一字")]
@@ -2082,6 +2465,102 @@ def test_watchlist_unified_score():
     body3 = "\n".join(lines3)
     assert "94分" in body3 and "龙头·打板" in body3
     print("PASS watchlist unified score")
+
+
+def test_ziyang_xgb_missing_falls_back_to_logistic():
+    """xgboost 不可用时紫阳必须回落 logistic（2026-12-01 修复）。
+
+    此前 _fit_xgb 内 `import xgboost` 无保护，MODEL_KIND=xgb 下 train() 直接抛
+    ModuleNotFoundError → ensure_model 抛 RuntimeError「模型不可用」→ 整条紫阳
+    预判链失效（实测）。vane/model.py 有同款 try/except 兜底回落 logreg，紫阳没有。
+    """
+    from ziyang import scorer as ZS
+
+    X = np.random.default_rng(7).normal(size=(40, len(ZS.LOGIT_FEATS)))
+    y = (np.arange(40) % 4 == 0).astype(float)
+    meta = {"trained_at": "2026-12-01 00:00:00"}
+    real_fit_xgb = ZS._fit_xgb
+
+    def _no_xgb(_X, _y):
+        raise ModuleNotFoundError("No module named 'xgboost'")
+
+    ZS._fit_xgb = _no_xgb
+    try:
+        out = ZS._fit_model(X, y, meta)
+    finally:
+        ZS._fit_xgb = real_fit_xgb
+    assert meta.get("ok"), meta
+    assert meta.get("kind") != "xgb", meta
+    assert meta.get("coef") and meta.get("intercept") is not None, meta
+    assert "ModuleNotFoundError" in (meta.get("xgb_error") or ""), meta
+    assert out["booster"] is None and out["iso"] is None
+    print("PASS ziyang xgb missing falls back to logistic")
+
+
+def test_vane_booster_cache_invalidated_on_replace():
+    """重训后读 prev 不得返回旧缓存（2026-12-01 修复）。
+
+    _BOOTER_CACHE 此前只按 path 键；model_xgb.prev.json 会被 train() 的
+    os.replace 覆盖（重训时把现役 booster 归档成 prev）→ 缓存里留着上一代
+    booster → 同一进程内「先读 prev、再重训」时，新旧对照用的就是过期 booster
+    打分。修复：缓存键带文件指纹（mtime_ns + size + inode），文件被替换即失效；
+    归档/读取处另加显式 pop。
+
+    （2026-12-02 复审 B-15：本 docstring 原写「mtime_ns + size」，与实现不符
+    ——vane/model._artifact_fingerprint 取的是 (st_mtime_ns, st_size, st_ino)
+    三元组，多一个 inode 是为了区分「同大小、同 mtime 的替换」。）
+
+    用假 xgboost 模块驱动（不打真实依赖）：被缓存的「booster」= 文件内容。
+    """
+    import tempfile
+    import types
+
+    import vane.model as VM
+
+    class _FakeBooster:
+        def __init__(self):
+            self.tag = None
+
+        def load_model(self, path):
+            with open(path, encoding="utf-8") as f:
+                self.tag = f.read()
+
+    fake = types.ModuleType("xgboost")
+    fake.Booster = _FakeBooster
+    saved_mod = sys.modules.get("xgboost")
+    sys.modules["xgboost"] = fake
+    tmp = tempfile.mkdtemp()
+    try:
+        path = os.path.join(tmp, "model_xgb.json")
+        prev = os.path.join(tmp, "model_xgb.prev.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("gen1")
+        with open(prev, "w", encoding="utf-8") as f:
+            f.write("gen0")
+        VM._BOOTER_CACHE.clear()
+        b0 = VM._load_booster(prev)
+        assert b0.tag == "gen0"
+        assert VM._load_booster(prev) is b0            # 未变 → 命中缓存
+        # 重训：现役件被归档覆盖 prev 路径（train() 的 os.replace）
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("gen1")
+        os.replace(path, prev)
+        b1 = VM._load_booster(prev)
+        assert b1 is not b0, "归档件被覆盖后仍返回旧 booster（缓存未失效）"
+        assert b1.tag == "gen1", b1.tag
+        # 现役路径同样：内容换了必须重新加载
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("gen2")
+        b2 = VM._load_booster(path)
+        assert b2.tag == "gen2" and b2 is not b1
+    finally:
+        VM._BOOTER_CACHE.clear()
+        if saved_mod is None:
+            sys.modules.pop("xgboost", None)
+        else:
+            sys.modules["xgboost"] = saved_mod
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS vane booster cache invalidated on replace")
 
 
 def test_ziyang_progress():
@@ -2324,13 +2803,15 @@ def test_ziyang_judgement_baseline_recall():
     day, vday = dt.date(2026, 9, 16), dt.date(2026, 9, 17)
     tmp = tempfile.mkdtemp()
     old = {k: getattr(zc, k) for k in
-           ("LEDGER_CSV", "SEAT_TRADES_CSV", "ROOT")}
+           ("LEDGER_CSV", "SEAT_TRADES_CSV", "ARCHIVE_DIR")}
     try:
-        zc.ROOT = tmp
         zc.LEDGER_CSV = os.path.join(tmp, "ledger.csv")
         zc.SEAT_TRADES_CSV = os.path.join(tmp, "seat.csv")
         # 归档：T 日主板封板 600100/000100，炸板 600200（不计），创业板封板 300999（不计）
+        # 2026-12-02 复审 B-4：归档路径改为 ziyang.config.ARCHIVE_DIR（随 --out 走），
+        # 不再是 <ROOT>/out/archive 的硬编码拼接 → 隔离点同步改到 ARCHIVE_DIR。
         arc = os.path.join(tmp, "out", "archive")
+        zc.ARCHIVE_DIR = arc
         os.makedirs(arc, exist_ok=True)
         pd.DataFrame({"code": ["600100", "000100", "600200", "300999"],
                       "zt_status": ["封板", "封板", "炸板", "封板"]}).to_csv(
@@ -2451,9 +2932,15 @@ def test_vane_ranking():
     print("PASS vane ranking")
 
 
+@_network
+@_tmp_turnover_dir
 def test_vane_scan_pipeline():
     """风向标编排：池数据 → 筛选（主板/ST 过滤、名额、梯队、不足3只场景）。
-    在真实消费模块 vane.screen 上打补丁，池行用东财 dict 原始格式喂真 parse_pool。"""
+    在真实消费模块 vane.screen 上打补丁，池行用东财 dict 原始格式喂真 parse_pool。
+
+    注意：断板日的换手率要经 vane.turnover.daily_turnover 向在线两源补取，
+    所以这条用例实际会打东财/新浪——WSD_OFFLINE=1 时跳过（见 tests/conftest.py）。
+    """
     import vane.screen as VS
     dates = ([dt.date(2026, 11, x) for x in range(2, 7)]        # 11-02 ~ 11-06
              + [dt.date(2026, 11, x) for x in range(9, 14)])    # 11-09 ~ 11-13
@@ -2564,7 +3051,11 @@ def test_vane_section():
          mock.patch.object(LG, "summary", return_value={"n": 5, "promoted": 2}):
         block = vane.section_lines(D)
     joined = _ts.strip_ansi("\n".join(block))
-    assert block[0].startswith("▎情绪风向标") and block[-1] == ""
+    # 去 ANSI 后比对：termstyle 的开关取自 sys.stdout.isatty()，Git Bash 的
+    # /dev/null 对原生 Windows Python 报 isatty()=True → 区块标题带 ANSI 码，
+    # 字面量比对会假失败（脚本入口曾因此退出 1）。断言语义不变。
+    assert (_ts.strip_ansi(block[0]).startswith("▎情绪风向标")
+            and _ts.strip_ansi(block[-1]) == "")
     assert "★★★" in joined and "#1 002148" in joined          # 星级=score100 分档
     assert "6天5板断1(晋6)" in joined and "模型分-1.20" in joined
     assert "封成比0.04 · 09:30封" in joined and "通信服务" in joined
@@ -2706,6 +3197,12 @@ def test_vane_model_train_score():
     VM, VC, tmp, dates, orig, saved = _vane_model_env({})
     try:
         import vane.screen as VS
+        # 断板日换手补取走在线源（东财/新浪日K）——本用例不联网：
+        # 此前未标 @_network，pytest 下会真发请求（CI 的 WSD_OFFLINE=1 也不
+        # 跳过它），并把取到的数写进换手库。池数据已被 _vane_model_env 打桩，
+        # 这里只需把换手补取也打桩即可完全离线。
+        _orig_turn = VS.daily_turnover
+        VS.daily_turnover = lambda *a, **k: {}
         T_DAY = dt.date(2026, 11, 13)
         meta = VM.train(T_DAY)
         assert meta["ok"] and meta["kind"] == "logreg"
@@ -2740,6 +3237,7 @@ def test_vane_model_train_score():
         assert all(r.get("shadow_rank") for r in rows0
                    if int(r["B"]) in VC.BOARD_RANGE)    # 缺模型影子照登
     finally:
+        VS.daily_turnover = _orig_turn
         _vane_model_restore(VM, VC, orig, saved, tmp)
     print("PASS vane model train/score")
 
@@ -2786,6 +3284,97 @@ def test_vane_model_ensure():
     finally:
         _vane_model_restore(VM, VC, orig, saved, tmp)
     print("PASS vane model ensure")
+
+
+def test_vane_zspace_guards_artifact_drift():
+    """_zspace 必须对「工件口径不符」显式报错（2026-12-01 修复）。
+
+    此前 meta["mu"] 缺失时 np.array(None, dtype=float) → 静默 nan（推理出 nan
+    分数、排序全废且零留痕）；维度不符时靠广播凑出乱七八糟的形状。日志里
+    分不清「缺依赖」与「口径漂移」，排查无从下手。
+    """
+    import vane.model as VM
+
+    X = np.zeros((3, 4))
+    ok_meta = {"mu": [0.0] * 4, "sd": [1.0] * 4}
+    assert VM._zspace(X, ok_meta).shape == (3, 4)
+
+    def _expect_drift(meta, X_=X):
+        try:
+            VM._zspace(X_, meta)
+        except ValueError as e:
+            assert "工件口径不符" in str(e), str(e)
+            return
+        raise AssertionError(f"工件口径不符未报错：{meta}")
+
+    _expect_drift({"sd": [1.0] * 4})                  # 缺 mu
+    _expect_drift({"mu": [0.0] * 4})                  # 缺 sd
+    _expect_drift({"mu": None, "sd": [1.0] * 4})      # mu 为 None
+    _expect_drift({"mu": [0.0] * 3, "sd": [1.0] * 4})  # mu/sd 长度不一致
+    _expect_drift({"mu": [0.0] * 4, "sd": [1.0] * 5})
+    _expect_drift(ok_meta, np.zeros((3, 5)))          # 特征维度与训练维度不符
+    print("PASS vane zspace guards artifact drift")
+
+
+def test_vane_refit_preserves_trained_at():
+    """每日微调不得改写 trained_at（2026-12-01 修复）——否则三日门形同虚设。
+
+    refit_today 的 docstring 承诺「refit 更新 refit_at 与工件，**不动
+    trained_at**——三日重训节奏不被每日微调吞掉」。但 logreg 分支直接调
+    train(today)，train() 把 trained_at 写成今天，再合并回旧 meta →
+    三日门（_usable 按 trained_at 判「距上次重训几天」）每天都被推到今天
+    → **三日重训永不触发**（实测：refit 前 2026-11-10，refit 后 2026-11-13；
+    8 个连续交易日滑动窗口模拟确认从第 2 天起每天返回「三日门通过，复用现有
+    模型」）。而 logreg 恰是 MODEL_KIND 的当前值。
+
+    注：xgb 分支（warm-start）本就不动 trained_at，故只测 logreg 分支。
+    """
+    VM, VC, tmp, dates, orig, saved = _vane_model_env({})
+    try:
+        import vane.screen as VS
+        # 微调要求「近窗样本 ≥10 行」：合成宇宙的近窗只有 9 行 → 补一只票
+        base_pool = VM.pool_raw
+
+        def _pool_more(kind, d):
+            rows = list(base_pool(kind, d) or [])
+            if kind == "zt" and d in ("20261109", "20261110", "20261111",
+                                      "20261112", "20261113"):
+                rows.append({"c": "600009", "n": "壬九", "p": 12340, "zdp": 9.97,
+                             "amount": 8e7, "hs": 500.0, "lbc": 1, "fbt": 93100,
+                             "fund": 1.6e8, "hybk": "测试业", "ltsz": 5e9})
+            return rows
+
+        VM.pool_raw = _pool_more
+        VS.pool_raw = _pool_more
+
+        T0 = dt.date(2026, 11, 10)
+        meta = VM.train(T0)
+        assert meta["ok"] and meta["kind"] == "logreg", meta
+        trained_at = meta["trained_at"]
+        assert trained_at.startswith("2026-11-10"), trained_at
+
+        # ── 连续多日微调：trained_at 必须一路不变 ──
+        for d in (dt.date(2026, 11, 11), dt.date(2026, 11, 12),
+                  dt.date(2026, 11, 13)):
+            msg = VM.refit_today(d)
+            assert "微调完成" in msg, (d, msg)
+            cur = VM._meta_load()
+            assert cur["trained_at"] == trained_at, (d, cur["trained_at"])
+            assert cur.get("refit_at", "").startswith(f"{d:%Y-%m-%d}"), cur
+
+        # ── 三日门必须照常到期 ──
+        win12 = [d for d in dates if d <= dt.date(2026, 11, 12)]
+        assert VM._usable(cur, win12)          # 窗口末日 11-12 → 距 2 日，仍新鲜
+        assert not VM._usable(cur, dates)      # 窗口末日 11-13 → 距 3 日 → 到期
+        # 滑动窗口模拟：连续 8 个交易日推进，三日门必须到期
+        # （修复前 trained_at 每天被推到今天 → 每天「新鲜」→ 三日重训永不触发）
+        sim_days = [dt.date(2026, 11, x) for x in (11, 12, 13, 16, 17, 18, 19, 20)]
+        expired = sum(1 for d in sim_days
+                      if not VM._usable(cur, [x for x in dates if x <= d]))
+        assert expired >= 6, expired
+    finally:
+        _vane_model_restore(VM, VC, orig, saved, tmp)
+    print("PASS vane refit preserves trained_at")
 
 
 def test_auction_guard_and_parse():
@@ -3039,6 +3628,71 @@ def test_auction_collect_offline():
         AC.DATA_DIR, AC.LEDGER_DIR, AC.MINUTE_DIR, AC.ARCHIVE_DIR = orig
         shutil.rmtree(tmp, ignore_errors=True)
     print("PASS auction collect offline")
+
+
+def test_auction_all_skipped_not_collected():
+    """全票跳过 = 未采集：不落空分片、该执行日不被标记为已采集（2026-12-01 修复）。
+
+    fetch_minute_days 对某代码返回空列表（上游无数据：停牌/退市/窗口外）时，
+    collect 的 failed 与 truncated 都是 0 → 此前会 write_csv 落一个**只有表头
+    的空分片** → _collected_days 只看文件名是否存在 → 该执行日被判「已采集」
+    → 腾讯分时窗口滑过该日后 daily_sync（key in done → continue）直接跳过
+    → **该执行日分时原料永久丢失**（与模块 docstring 承诺的「整天成功才落盘…
+    保留期内下次运行自动重试」相悖）。
+    """
+    import tempfile
+
+    import auction
+    import fstore
+    from auction import config as AC
+
+    tmp = tempfile.mkdtemp()
+    orig = (AC.DATA_DIR, AC.LEDGER_DIR, AC.MINUTE_DIR, AC.ARCHIVE_DIR)
+    AC.DATA_DIR, AC.ARCHIVE_DIR = tmp, os.path.join(tmp, "archive")
+    AC.LEDGER_DIR = os.path.join(tmp, "ledger")
+    AC.MINUTE_DIR = os.path.join(tmp, "minute")
+    AC._ensure_in_data_dir(AC.LEDGER_DIR, AC.MINUTE_DIR)
+    os.makedirs(AC.ARCHIVE_DIR)
+    orig_fetch = data_source.fetch_minute_days
+    t2, x2 = dt.date(2026, 11, 20), dt.date(2026, 11, 23)
+    arc = pd.DataFrame([dict(code="600001", name="甲股", zt_status="封板",
+                              close=10.00, prev_close=9.09, lianban=1,
+                              vol_ratio=0.7, board_score=72)])
+    arc.to_csv(os.path.join(AC.ARCHIVE_DIR, f"signals_{t2:%Y%m%d}.csv"),
+               index=False, encoding="utf-8-sig")
+    data_source.fetch_minute_days = lambda code: []       # 上游无该代码数据
+    try:
+        res = auction.collect(x2, t2)
+        assert res.get("error"), res
+        assert res["rows"] == 0, res
+        # 连只有表头的空分片都不落
+        assert not os.path.isdir(AC.LEDGER_DIR) or os.listdir(AC.LEDGER_DIR) == [], \
+            os.listdir(AC.LEDGER_DIR)
+        # 该执行日不被标记为已采集
+        assert f"{x2:%Y-%m-%d}" not in auction._collected_days()
+        assert auction._load() == []
+
+        # 保留期内下次运行自动重试（数据回来后正常落盘）
+        pts = [("0930", 10.40, 100.0, 1e6), ("0945", 11.00, 200.0, 2e6),
+               ("1500", 11.00, 300.0, 3e6)]
+        data_source.fetch_minute_days = lambda code: [
+            dict(date="20261123", complete=True, points=pts),
+            dict(date="20261120", complete=True, points=pts)]
+        res2 = auction.collect(x2, t2)
+        assert not res2.get("error") and res2["rows"] == 1, res2
+        assert f"{x2:%Y-%m-%d}" in auction._collected_days()
+        assert len(auction._load()) == 1
+
+        # 历史上遗留的空分片（只有表头）同样不算已采集 → 该日可被重新采集
+        os.remove(os.path.join(AC.LEDGER_DIR, f"{x2:%Y-%m-%d}.csv"))
+        fstore.write_csv(os.path.join(AC.LEDGER_DIR, f"{x2:%Y-%m-%d}.csv"),
+                         list(AC.COLS), [])
+        assert f"{x2:%Y-%m-%d}" not in auction._collected_days()
+    finally:
+        data_source.fetch_minute_days = orig_fetch
+        AC.DATA_DIR, AC.LEDGER_DIR, AC.MINUTE_DIR, AC.ARCHIVE_DIR = orig
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS auction all skipped not collected")
 
 
 def test_fstore_text_contract():
@@ -3301,7 +3955,12 @@ def test_round3_cache_and_bars_guards():
         cache_store.save_result(td, prev, [{"code": "600000"}], [], [{"code": "600000"}],
                                 bars={"600000": hist})
         forged = cache_store.load(td, prev)             # 走模块自己的读路径
-        forged["ts"] = dt.datetime.combine(prev, dt.time(14, 0)).timestamp()
+        # ts 按**北京时间**构造（is_intraday_cache 用北京时间换算 epoch：
+        # 此前用宿主机本地时区，非 CST 机器上判定整体平移 8 小时）
+        import clock as _clock
+        _tz = _clock.cn_tz()
+        forged["ts"] = dt.datetime.combine(
+            prev, dt.time(14, 0), _tz).timestamp() if _tz else             dt.datetime.combine(prev, dt.time(14, 0)).timestamp()
         fstore.write_pkl(cache_store.file_path(td, prev), forged)
         assert cache_store.is_intraday_cache(cache_store.load(td, prev), prev)
         assert pipeline.seed_bars_from_prev(td, day, [prev, day], {}) == {}
@@ -3540,9 +4199,37 @@ def test_round3_auction_report_gates():
     print("PASS round3 auction report gates")
 
 
+def _skip_missing_dep(name: str) -> None:
+    """缺依赖时按设计跳过，而不是硬失败。
+
+    pytest 入口（python -m pytest）：走 pytest.skip → 用例记为 skipped。
+    脚本入口（python tests/test_logic.py，README 记的自检命令）：pytest.skip 抛
+    的 Skipped(BaseException) 会中断整个脚本——那里改成打印一行说明后正常返回，
+    让其余用例照跑。
+
+    入口靠 PYTEST_CURRENT_TEST 判（pytest 在执行用例期间自己设的环境变量），
+    不能用 `"pytest" in sys.modules`：本模块顶层的 @_network 装饰器在导入期就会
+    import pytest，脚本模式下 sys.modules 里一样有它。
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        import pytest
+        pytest.skip(f"{name} 未安装：跳过该用例（requirements.txt 已声明，"
+                    f"缺依赖是环境问题，不是用例失败）")
+    print(f"SKIP {name} 未安装：跳过该用例")
+
+
 def test_round3_vane_model_space():
     """vane：推理必须走训练时的标准化空间；缺标准化参数的 meta 不可复用；
     日历不可用不登记；训练样本只取缺池日之后的连续覆盖尾段。"""
+    # xgboost 是本用例的硬依赖：要比对 booster 的预测值，必须真训练一个。
+    # requirements.txt 声明了它，但解释器可能没装全（兄弟用例
+    # test_vane_model_ensure 也是这个前提）——缺依赖时按设计跳过，不硬失败。
+    # 判据复用生产侧的 VM._xgb_ready()，与降级路径同口径。
+    from vane import model as VM
+    if not VM._xgb_ready():
+        _skip_missing_dep("xgboost")
+        return
+
     import xgboost as xgb
     from vane import screen as VS
 
@@ -3596,14 +4283,16 @@ def test_round3_ziyang_guards():
                      encoding="utf-8-sig")
         b.write_text("交易日期,股票代码,买入金额,卖出金额\n2026-11-18,600000,1,0\n",
                      encoding="utf-8-sig")
-        keep = (ZC.SEAT_TRADES_CSV, ZS._ZCL_CSV)
-        ZC.SEAT_TRADES_CSV, ZS._ZCL_CSV = str(a), str(b)
+        keep = (ZC.SEAT_TRADES_CSV, ZS._zcl_csv)
+        ZC.SEAT_TRADES_CSV = str(a)
+        ZS._zcl_csv = lambda: str(b)     # 2026-12-02 复审 B-4：路径改为运行时函数
         try:
             assert ZS._labels_covered_through() == "2026-11-18"    # 两份里较早的那份
             b.write_text("broken", encoding="utf-8")
             assert ZS._labels_covered_through() == ""              # 一份读坏 = 标签不可信
         finally:
-            ZC.SEAT_TRADES_CSV, ZS._ZCL_CSV = keep
+            ZC.SEAT_TRADES_CSV = keep[0]
+            ZS._zcl_csv = keep[1]
 
         snaps = []
         keep = (ZL.persist_ranking, ZC.LEDGER_CSV, ZL.now_cn)
@@ -3713,6 +4402,7 @@ def test_round4_optimization_equivalences():
     print("PASS round4 optimization equivalences")
 
 
+@_tmp_turnover_dir
 def test_vane_turn_gate():
     """风向标换手门槛（2026-11-25 用户规则）：本轮（涨停日+断板日）至少 3 个交易日
     换手≥10% 才占名额，不设上限。断板日换手从日K补，只在判定取决于它时才取；
@@ -3763,7 +4453,7 @@ def test_vane_turn_gate():
     calls: list = []
     fake_need: list = []
 
-    def fake_daily_turnover(code, start, end, need=None):
+    def fake_daily_turnover(code, start, end, need=None, defer_write=False):
         calls.append(code)
         fake_need.append(list(need or []))
         return {iso[7]: 15.0} if code == "600002" else {}
@@ -3843,13 +4533,15 @@ def test_vane_turn_gate():
         VT._MEMO.clear()
         VT.daily_turnover("600009", d10, d12, ["2026-11-10"])
         assert net == ["600009"]                                     # 第二次走本地
-        DS.fetch_turnover = lambda code, s, e: {}                    # 在线、baostock 全挂
+        DS.fetch_turnover = lambda code, s, e: {}                    # 在线源答了但该股无数据
         VT._ZIYANG_BARS = {"600777": pd.DataFrame({"date": ["2026-11-12"], "turnover": [7.25]})}
         VT._MEMO.clear()
         VT._DEAD.clear()
         for code in ("600888", "600999"):
             assert VT.daily_turnover(code, d12, d12, ["2026-11-12"]) == {}
-        assert VT._DEAD == {"online", "baostock"}                    # 整源不可用只试一次
+        # 空结果但源正常应答 → 不计失败、不熔断（2026-12-01：一次空结果就熔断整源
+        # 会让一只冷门票污染全市场的断板日换手取数）
+        assert VT._DEAD == {}, VT._DEAD
         assert VT.daily_turnover("600777", d12, d12, ["2026-11-12"]) == {"2026-11-12": 7.25}
         for day in ("2026-11-01", "2026-11-02", "2026-11-03"):
             VT.record(day, {"600009": 1.0})
@@ -3894,17 +4586,2578 @@ def test_vane_turn_gate():
     print("PASS vane turn gate")
 
 
+def test_vane_turnover_breaker_granularity():
+    """换手取数的熔断粒度（2026-12-01 修复）：一只冷门票不得污染全市场。
+
+    旧行为：_online_turnover 吞异常返回 {}，daily_turnover 见空即把整源写进
+    **进程级全局**的 _DEAD ——此后所有在线补取全部跳过。实测 3 只票（第 2 只
+    当日无换手数据）：票1 正常、票2 空、**票3（正常）也被跳过**，在线源只被
+    调用 2 次（应为 3）。后果：vane/screen._turn_stats 对每只候选补断板日换手
+    时，后面的候选全取不到 → turn_ok 门槛（TURN_GATE_DAYS=3）按残缺数据判定
+    → 候选被误挡。
+
+    新行为：①「源正常应答但该股无数据」不算失败、更不熔断；②真正源故障连续
+    失败 DEAD_STREAK_MAX 次才熔断。
+    """
+    import shutil
+    import tempfile
+
+    import data_source as DS
+    import vane.config as VC
+    import vane.turnover as VT
+
+    tmp = tempfile.mkdtemp()
+    keep = (DS.fetch_turnover, VT._baostock_turnover, VC.TURNOVER_DIR,
+            VT._ZIYANG_BARS)
+    VC.TURNOVER_DIR = os.path.join(tmp, "turnover")
+    VT._ZIYANG_BARS = {}
+    VT._MEMO.clear()
+    VT._DEAD.clear()
+    calls: list = []
+
+    def fake_online(code, s, e):
+        calls.append(code)
+        if code == "600002":
+            return {}                      # 冷门票：源正常应答但该股无数据
+        return {"2026-11-10": 12.0}
+
+    DS.fetch_turnover = fake_online
+    VT._baostock_turnover = lambda code, s, e: {}
+    d10, d12 = dt.date(2026, 11, 10), dt.date(2026, 11, 12)
+    try:
+        # ── 1) 3 只票，第 2 只无数据：第 3 只仍必须取到换手 ──
+        assert VT.daily_turnover("600001", d10, d12, ["2026-11-10"]) == {"2026-11-10": 12.0}
+        assert VT.daily_turnover("600002", d10, d12, ["2026-11-10"]) == {}
+        assert VT.daily_turnover("600003", d10, d12, ["2026-11-10"]) == {"2026-11-10": 12.0}
+        assert calls == ["600001", "600002", "600003"], calls
+        assert VT._DEAD == {}, VT._DEAD    # 冷门票不熔断整源
+
+        # ── 2) 真故障：连续 3 次才熔断，且熔断后不再白等 ──
+        VT._MEMO.clear()
+        VT._DEAD.clear()
+        calls.clear()
+
+        def _boom(code, s, e):
+            calls.append(code)
+            raise ConnectionError("源不可达")
+
+        DS.fetch_turnover = _boom
+        for i in range(5):
+            VT._MEMO.clear()
+            VT.daily_turnover(f"60010{i}", d12, d12, ["2026-11-12"])
+        assert len(calls) == VT.DEAD_STREAK_MAX, calls     # 熔断后不再逐只白等
+        assert VT._DEAD.get("online", 0) == VT.DEAD_STREAK_MAX, VT._DEAD
+
+        # ── 3) 源恢复：连续失败计数清零，源重新可用 ──
+        VT._MEMO.clear()
+        VT._DEAD.clear()
+        DS.fetch_turnover = fake_online
+        VT.daily_turnover("600001", d10, d12, ["2026-11-10"])
+        assert VT._DEAD == {}, VT._DEAD
+    finally:
+        DS.fetch_turnover, VT._baostock_turnover, VC.TURNOVER_DIR, VT._ZIYANG_BARS = keep
+        VT._MEMO.clear()
+        VT._DEAD.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS vane turnover breaker granularity")
+
+
+def test_fetch_turnover_mixed_source_failure_propagates():
+    """换手取数：混合组合（一级无数据 + 二级故障）必须上抛并计入熔断。
+
+    2026-12-02 复审 B-3：fetch_turnover 此前用**一个 `answered` 布尔**混着表达
+    「源正常应答（该股无数据）」与「源真故障」两件事 →
+      东财抛 EmptyDataError（源正常、该股无数据）→ answered=True
+      新浪抛网络故障 → 因 `not answered` 不成立 → **返回 {} 而不抛**
+    上层收到 {} 当成「源正常但该股无数据」→ **不计入熔断计数** → 熔断永不触发。
+    即「只有源故障才计数」这条口径此前只在「两级源都故障」时成立。
+
+    本用例钉住三件事：
+      ① 一级 EmptyDataError + 二级真故障 → **必须上抛**（不得静默返回 {}）；
+      ② 两级都 EmptyDataError → 返回 {}（源健康、该股无数据，不算故障）；
+      ③ 上抛后调用方的熔断连续失败计数**必须 +1**（否则熔断形同虚设）。
+    """
+    import shutil
+    import tempfile
+
+    import datasources.kline as K
+    import data_source as DS
+    import vane.config as VC
+    import vane.turnover as VT
+    from datasources.http import EmptyDataError
+
+    keep = (K._turnover_em, K._turnover_sina)
+    d0, d1 = dt.date(2026, 11, 10), dt.date(2026, 11, 12)
+    try:
+        # ── ① 一级「无数据」+ 二级「真故障」→ 必须上抛 ──
+        def _em_empty(code, s, e):
+            raise EmptyDataError(f"东财无 {code} 的换手数据")
+
+        def _sina_boom(code, s, e):
+            raise ConnectionError("新浪源不可达")
+
+        K._turnover_em, K._turnover_sina = _em_empty, _sina_boom
+        try:
+            K.fetch_turnover("600001", d0, d1)
+            raise AssertionError("混合组合必须上抛（不得静默返回 {}）")
+        except EmptyDataError:
+            raise AssertionError("混合组合应上抛**真故障**，不是 EmptyDataError")
+        except ConnectionError:
+            pass
+
+        # ── ② 两级都「无数据」→ 返回 {}（源健康，不算故障）──
+        K._turnover_em, K._turnover_sina = _em_empty, _em_empty
+        assert K.fetch_turnover("600001", d0, d1) == {}
+
+        # ── ③ 上抛后调用方的熔断计数必须 +1（否则熔断永远不触发）──
+        tmp = tempfile.mkdtemp()
+        keep2 = (DS.fetch_turnover, VT._baostock_turnover, VC.TURNOVER_DIR,
+                 VT._ZIYANG_BARS)
+        VC.TURNOVER_DIR = os.path.join(tmp, "turnover")
+        VT._ZIYANG_BARS = {}
+        VT._MEMO.clear()
+        VT._DEAD.clear()
+        DS.fetch_turnover = lambda code, s, e: (_ for _ in ()).throw(
+            ConnectionError("源不可达"))
+        VT._baostock_turnover = lambda code, s, e: {}
+        try:
+            VT.daily_turnover("600001", d0, d1, ["2026-11-10"])
+            assert VT._DEAD.get("online", 0) == 1, VT._DEAD
+        finally:
+            DS.fetch_turnover, VT._baostock_turnover, VC.TURNOVER_DIR, VT._ZIYANG_BARS = keep2
+            VT._MEMO.clear()
+            VT._DEAD.clear()
+            shutil.rmtree(tmp, ignore_errors=True)
+    finally:
+        K._turnover_em, K._turnover_sina = keep
+    print("PASS fetch_turnover mixed source failure propagates")
+
+
+def test_turnover_format_drift_counts_as_source_failure():
+    """换手源三态区分（复审#9/#4/#6）。
+
+    - 列数漂移（非空 klines 零行结构合法）/ 全 nan/inf（结构合法但零有限值）
+      → 源故障 RuntimeError，计入熔断；
+    - klines 缺失/为空、或结构合法但 f61 全为 "-" 停牌占位（整段停牌）
+      → 健康无数据 EmptyDataError，**不计故障**（复审#4 修正此前误判）。
+    """
+    import shutil
+    import tempfile
+
+    import datasources.kline as K
+    import vane.config as VC
+    import vane.turnover as VT
+    from datasources.http import EmptyDataError
+
+    d0, d1 = dt.date(2026, 11, 10), dt.date(2026, 11, 12)
+    keep_http = K._http_get_json
+    try:
+        # ① 非空 klines、列数漂移（全行 < 11 列）→ 源故障，不是 EmptyDataError
+        K._http_get_json = lambda url, params, **kw: {
+            "klines": ["2026-11-10,1,2,3,4,5", "2026-11-11,1,2,3,4,5"]}
+        try:
+            K._turnover_em("600001", d0, d1)
+            raise AssertionError("格式漂移应抛源故障")
+        except EmptyDataError:
+            raise AssertionError("格式漂移不得判成健康无数据")
+        except RuntimeError:
+            pass
+        # ② 非空 klines、结构合法（11 列）但 f61 全为 "-" 停牌占位 → 整段停牌，
+        #    合法但无数据（EmptyDataError），**不计源故障**（复审#4 修正：此前
+        #    把全停牌误判为格式漂移 → 累积在线源熔断）
+        K._http_get_json = lambda url, params, **kw: {
+            "klines": ["2026-11-10,1,2,3,4,5,6,7,8,9,-",
+                       "2026-11-11,1,2,3,4,5,6,7,8,9,-"]}
+        try:
+            K._turnover_em("600001", d0, d1)
+            raise AssertionError("全停牌应抛 EmptyDataError")
+        except RuntimeError:
+            raise AssertionError("全停牌（f61 全 '-'）不得判成源故障/格式漂移")
+        except EmptyDataError:
+            pass
+        # ②b 结构合法、f61 全为 nan/inf（可解析但非有限）→ 数值污染＝源故障
+        #     （复审#6：math.isfinite 过滤后零有限值，按格式漂移计熔断）
+        for bad in ("nan", "inf"):
+            K._http_get_json = lambda url, params, **kw: {
+                "klines": [f"2026-11-10,1,2,3,4,5,6,7,8,9,{bad}",
+                           f"2026-11-11,1,2,3,4,5,6,7,8,9,{bad}"]}
+            try:
+                K._turnover_em("600001", d0, d1)
+                raise AssertionError("全非有限值应抛源故障")
+            except EmptyDataError:
+                raise AssertionError("nan/inf 污染不得判成健康无数据")
+            except RuntimeError:
+                pass
+        # ③ klines 缺失/为空 → 仍是健康无数据（EmptyDataError），没改坏
+        for payload in ({"klines": []}, {}):
+            K._http_get_json = lambda url, params, **kw: payload
+            try:
+                K._turnover_em("600001", d0, d1)
+                raise AssertionError("空 klines 应抛 EmptyDataError")
+            except EmptyDataError:
+                pass
+    finally:
+        K._http_get_json = keep_http
+
+    # ④ 全链：两源都格式漂移 → daily_turnover 的 online 连续失败计数 +1；
+    #    对照：两源都健康无数据 → 计数清零（不熔断）
+    class _DriftAK:
+        @staticmethod
+        def stock_zh_a_daily(symbol, start_date, end_date, adjust):
+            return pd.DataFrame({"date": ["2026-11-10"],
+                                 "turnover": [float("nan")]})
+
+    class _EmptyAK:
+        @staticmethod
+        def stock_zh_a_daily(symbol, start_date, end_date, adjust):
+            return pd.DataFrame({"date": [], "turnover": []})
+
+    tmp = tempfile.mkdtemp()
+    keep = (K._http_get_json, K.ak, VT._baostock_turnover, VC.TURNOVER_DIR,
+            VT._ZIYANG_BARS)
+    VC.TURNOVER_DIR = os.path.join(tmp, "turnover")
+    VT._ZIYANG_BARS = {}
+    VT._baostock_turnover = lambda code, s, e: {}
+    VT._MEMO.clear()
+    VT._DEAD.clear()
+    try:
+        K._http_get_json = lambda url, params, **kw: {
+            "klines": ["2026-11-10,1,2,3,4,5"]}
+        K.ak = _DriftAK
+        VT.daily_turnover("600001", d0, d1, ["2026-11-10"])
+        assert VT._DEAD.get("online", 0) == 1, VT._DEAD
+        # 健康无数据：东财空 klines + 新浪空表 → {} 且计数清零
+        VT._MEMO.clear()
+        K._http_get_json = lambda url, params, **kw: {"klines": []}
+        K.ak = _EmptyAK
+        got = VT.daily_turnover("600002", d0, d1, ["2026-11-10"])
+        assert got == {}, got
+        assert "online" not in VT._DEAD, VT._DEAD
+    finally:
+        K._http_get_json, K.ak, VT._baostock_turnover, VC.TURNOVER_DIR, VT._ZIYANG_BARS = keep
+        VT._MEMO.clear()
+        VT._DEAD.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS turnover format drift counts as source failure")
+
+
+def test_turnover_sina_schema_and_finite_gaps():
+    """新浪换手 schema/有限值漏口（复审#6）。
+
+    - 非空 DataFrame 缺 turnover 列 → 格式漂移 RuntimeError（此前 EmptyDataError
+      被当健康无数据清熔断）；空表缺列仍是 EmptyDataError。
+    - inf 此前经 `v == v` 漏进结果 → 现按 math.isfinite 过滤；全 inf → 源故障。
+    """
+    import datasources.kline as K
+    from datasources.http import EmptyDataError
+
+    d0, d1 = dt.date(2026, 11, 10), dt.date(2026, 11, 12)
+    keep_ak = K.ak
+
+    class _MissingColAK:
+        @staticmethod
+        def stock_zh_a_daily(symbol, start_date, end_date, adjust):
+            return pd.DataFrame({"date": ["2026-11-10"], "close": [10.0]})
+
+    class _EmptyMissingColAK:
+        @staticmethod
+        def stock_zh_a_daily(symbol, start_date, end_date, adjust):
+            return pd.DataFrame({"date": [], "close": []})
+
+    class _InfAK:
+        @staticmethod
+        def stock_zh_a_daily(symbol, start_date, end_date, adjust):
+            return pd.DataFrame({"date": ["2026-11-10", "2026-11-11"],
+                                 "turnover": [float("inf"), 0.25]})
+
+    class _AllInfAK:
+        @staticmethod
+        def stock_zh_a_daily(symbol, start_date, end_date, adjust):
+            return pd.DataFrame({"date": ["2026-11-10"],
+                                 "turnover": [float("inf")]})
+
+    try:
+        # 非空缺列 → 源故障
+        K.ak = _MissingColAK
+        try:
+            K._turnover_sina("600001", d0, d1)
+            raise AssertionError("非空缺 turnover 列应抛源故障")
+        except EmptyDataError:
+            raise AssertionError("非空缺列不得判成健康无数据")
+        except RuntimeError:
+            pass
+        # 空表缺列 → 健康无数据
+        K.ak = _EmptyMissingColAK
+        try:
+            K._turnover_sina("600001", d0, d1)
+            raise AssertionError("空表应抛 EmptyDataError")
+        except EmptyDataError:
+            pass
+        # inf 与有限值混合 → 只保留有限值（inf 被过滤）
+        K.ak = _InfAK
+        got = K._turnover_sina("600001", d0, d1)
+        assert got == {"2026-11-11": 25.0}, got
+        # 全 inf → 零有限值 → 源故障
+        K.ak = _AllInfAK
+        try:
+            K._turnover_sina("600001", d0, d1)
+            raise AssertionError("全 inf 应抛源故障")
+        except EmptyDataError:
+            raise AssertionError("全 inf 不得判成健康无数据")
+        except RuntimeError:
+            pass
+    finally:
+        K.ak = keep_ak
+    print("PASS turnover sina schema/finite gaps")
+
+
+# ============================================================================
+# 第二批修复（2026-12-02）的回归测试
+# ============================================================================
+
+def test_clock_guards_timezone():
+    """时区守卫（第二批 P0-2）：宿主机非北京时区时，15:05/09:15 守卫整体平移 8 小时。
+
+    此前主工程 5 处守卫用裸 dt.datetime.now()（宿主机本地钟），ziyang 侧早已改用
+    now_cn()：北京时间 07:05 被判「已收盘」，真盘中（10:00）盘中保护**不触发**
+    → 盘中快照被当收盘数据落盘。现在统一走 clock.now_cn()，且守卫接受注入的
+    now —— 本用例用固定时刻断言，不依赖真实时区与真实时刻。
+    """
+    import clock
+    import config
+    from datasources import calendar as CAL
+    mk = dt.datetime
+    today = dt.date(2026, 12, 2)
+    yest = dt.date(2026, 12, 1)
+    # ── 盘中保护（pipeline.guard_intraday） ──
+    for hh, mm, should_raise in ((7, 5, False), (9, 14, False), (9, 15, True),
+                                  (10, 0, True), (14, 50, True), (15, 5, False)):
+        now = mk(2026, 12, 2, hh, mm)
+        try:
+            pipeline.guard_intraday(yest, [today], now=now)
+            raised = False
+        except RuntimeError:
+            raised = True
+        assert raised == should_raise, (hh, mm, raised)
+    # ── 收盘确认（resolve_trade_date）：07:05 未收盘 → 复盘上一交易日 ──
+    cal = [dt.date(2026, 11, 30), yest, today]
+    d = CAL.resolve_trade_date(None, calendar=cal, now=mk(2026, 12, 2, 7, 5))
+    assert d == yest, d
+    d = CAL.resolve_trade_date(None, calendar=cal, now=mk(2026, 12, 2, 15, 4))
+    assert d == yest, d
+    d = CAL.resolve_trade_date(None, calendar=cal, now=mk(2026, 12, 2, 15, 5))
+    assert d == today, d
+    # ── 缓存「盘中写入」判定：时间戳按北京时间换算（此前按宿主机本地时区） ──
+    tz = clock.cn_tz()
+    assert tz is not None, "缺 tzdata → 北京时间换算不可用"
+    intraday_ts = mk(2026, 12, 1, 14, 0, tzinfo=tz).timestamp()
+    closed_ts = mk(2026, 12, 1, 15, 30, tzinfo=tz).timestamp()
+    day = dt.date(2026, 12, 1)
+    assert cache_store.is_intraday_cache({"date": day, "ts": intraday_ts}, day)
+    assert not cache_store.is_intraday_cache({"date": day, "ts": closed_ts}, day)
+    # ── 时段常量的单一事实源 ──
+    assert config.AFTER_CLOSE_BUFFER_MINUTES == clock.AFTER_CLOSE_BUFFER_MINUTES
+    assert config.INTRADAY_GUARD_START == clock.INTRADAY_GUARD_START
+    assert clock.in_intraday_window(mk(2026, 12, 2, 10, 0)) is True
+    assert clock.in_intraday_window(mk(2026, 12, 2, 7, 5)) is False
+    assert clock.is_after_close(mk(2026, 12, 2, 15, 5)) is True
+    print("PASS clock guards (timezone)")
+
+
+def test_fstore_concurrent_same_target():
+    """原子写并发（第二批 P1-4）：确定性临时名 → 并发写同一目标会崩。
+
+    此前 _tmp_of 是确定性的 `x.tmp.txt`：4 线程写同一 target 时，一个写者的
+    os.replace 把另一个的 tmp 消费掉（实测 3 个 FileNotFoundError: 'report_latest
+    .tmp.txt' -> 'report_latest.txt'），更糟的是可能发布别人写到一半的内容
+    ——「原子写防半成品」的保证本身被破坏。现在临时名带 pid+随机后缀。
+    """
+    import threading
+    import tempfile
+
+    import fstore
+    with tempfile.TemporaryDirectory() as td:
+        target = os.path.join(td, "report_latest.txt")
+        errs: list = []
+
+        def _w(i):
+            try:
+                for _ in range(20):
+                    fstore.write_text(target, f"payload-{i}\n" * 50)
+            except Exception as e:                             # noqa: BLE001
+                errs.append(e)
+
+        ths = [threading.Thread(target=_w, args=(i,)) for i in range(4)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        assert not errs, errs
+        with open(target, encoding="utf-8") as f:
+            body = f.read()
+        # 最终内容完整（整块 payload，不是半截）
+        assert body.count("payload-") == 50, body.count("payload-")
+        assert body.endswith("\n")
+        # 无临时文件残留
+        assert not [f for f in os.listdir(td) if ".tmp" in f], os.listdir(td)
+        # 扩展名必须保留（xgboost.save_model 按扩展名选格式）
+        assert fstore._tmp_of(__import__("pathlib").Path(target)).suffix == ".txt"
+    print("PASS fstore concurrent write")
+
+
+def test_vane_pool_fetch_failure_aborts_registration():
+    """池取数失败 ≠ 该日无板（第二批 P0-1）：失败必须整体放弃当日登记。
+
+    取数失败与「合法空池」此前在上层被抹平为同一个 []：窗口内历史日拉失败 →
+    本轮板数 B 低估 → 真 4/5 板股不进候选 → 不进**不可改写**的预注册台账，
+    且主报告从不渲染 miss_days，读者完全看不出某天池数据缺失。
+    """
+    import vane
+    import vane.ledger as VL
+    import vane.screen as VS
+    from unittest import mock
+    dates = [dt.date(2026, 11, x) for x in range(2, 7)] + \
+            [dt.date(2026, 11, x) for x in range(9, 14)]
+    iso = [d.isoformat() for d in dates]
+    today = dates[-1]
+    miss_day = iso[3]                       # 窗口内某个历史日
+
+    def raw(code, name, lb=1):
+        return {"c": code, "n": name, "p": 12340, "zdp": 9.97, "amount": 8e7,
+                "hs": 500.0, "lbc": lb, "fbt": 93100, "fund": 1.6e8,
+                "hybk": "测试业", "ltsz": 5e9}
+
+    pools = {iso[9]: [raw("600001", "甲一", 4)], iso[8]: [raw("600001", "甲一", 3)],
+             iso[7]: [raw("600001", "甲一", 2)], iso[6]: [raw("600001", "甲一", 1)]}
+    ymd = {k.replace("-", ""): v for k, v in pools.items()}
+
+    def _mk(status):
+        def _pool_raw(kind, d):
+            if kind == "zt" and d == miss_day.replace("-", ""):
+                return None                     # 取数失败
+            return ymd.get(d) if kind == "zt" else []
+        return _pool_raw
+
+    keep = (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
+            VS._window_days)
+    VS.parse_pool = data_source.parse_pool
+    VS._window_days = lambda td, w=20: (dates, True)
+    VS.trade_calendar = lambda: dates
+    try:
+        # ── ① 真故障（error）：整体放弃，不登记 ──
+        VS.pool_raw = _mk("error")
+        VS.pool_status = lambda kind, d: ("error" if d == miss_day.replace("-", "")
+                                          else "ok")
+        built = VS.build_rows(today)
+        assert built.get("error"), built
+        assert miss_day in built["error"], built["error"]
+        assert miss_day in built["miss_days"]
+        # ── ② 上游明确无数据（nodata，永久不可得）：不放弃，但缺日要留痕 ──
+        VS.pool_status = lambda kind, d: ("nodata" if d == miss_day.replace("-", "")
+                                          else "ok")
+        built = VS.build_rows(today)
+        assert not built.get("error"), built
+        assert miss_day in built["miss_days"], built["miss_days"]
+        assert built["nodata_days"] == [miss_day], built["nodata_days"]
+        # ── ③ 主报告必须渲染缺日（此前只落 last_scan.json，从不渲染） ──
+        import termstyle as _ts
+        with mock.patch.object(VL, "rows_for", return_value=[]), \
+             mock.patch.object(VL, "summary", return_value={"n": 0}), \
+             mock.patch.object(VL, "scanned_on", return_value={
+                 "date": today.isoformat(), "n_picks": 0,
+                 "miss_days": 1, "miss_day_list": [miss_day]}):
+            block = _ts.strip_ansi("\n".join(vane.section_lines(today)))
+        assert "池缺日" in block and miss_day in block, block
+        # ── ④ 台账登记行的 note 带上缺日 ──
+        VL.register(today, [{"rank": 1, "code": "600001", "name": "甲一",
+                              "group": "4to5", "label": "4连板", "B": 4,
+                              "span": 4, "breaks": 0, "round_dates": [today.isoformat()]}],
+                    note="缺池日 " + miss_day)
+        rows = VL.rows_for(today)
+        assert rows and miss_day in rows[0]["note"], rows
+    finally:
+        (VS.pool_raw, VS.parse_pool, VS.trade_calendar) = keep[:3]
+        VS.pool_status = keep[3]
+        VS._window_days = keep[4]
+    print("PASS vane pool fetch failure aborts registration")
+
+
+def test_outdir_propagation():
+    """--out 必须一路透传（第二批 P0-3）：池存档/日历副本/vane/auction 同树。
+
+    此前这些路径各自硬编码 "out"：用 --out D:\\foo 运行时，主流程缓存/台账/报告
+    落在 D:\\foo，但风向标换手门槛读的快照仍来自默认 ./out/cache → 取不到换手
+    → 候选被「缺数据」误挡在门槛外；池存档也写进另一棵树。
+
+    2026-12-02 复审 B-4 扩面：断言覆盖到 **ziyang 的 fusion / legion /
+    profile / scorer / themed** 与 **vane 的 premium_data**。要害是 premium11：
+    模型工件走 VC.PREMIUM_MODEL_JSON、**训练数据**此前走 premium_data 的
+    硬编码 <ROOT>/out → 两棵树 → 数据与模型分家。
+    """
+    import inspect
+    import tempfile
+
+    import auction.config as AC
+    import datasources.calendar as CAL
+    import datasources.pools as POOLS
+    import outdir
+    import research_scan as RS
+    import vane.config as VC
+    import vane.premium_data as PD
+    import ziyang.config as ZC
+    import ziyang.fusion as ZFU
+    import ziyang.legion as ZLG
+    import ziyang.profile as ZPR
+    import ziyang.scorer as ZSC
+    import ziyang.themed as ZTH
+    # 复审#16：不得假设宿主未设 WSD_OUT_DIR——还原到**入口前生效值**而非
+    # configure(None)（后者按 env/默认解析，宿主设了 env 时下方断言假失败；
+    # 脚本入口还会把后续测试的输出树泄漏回真实 out）。
+    prev_out = outdir.current()
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            eff = outdir.configure(td)
+            assert eff == td
+            assert POOLS.POOL_ARCHIVE.startswith(td), POOLS.POOL_ARCHIVE
+            assert CAL.CALENDAR_FILE.startswith(td), CAL.CALENDAR_FILE
+            assert VC.DATA_DIR.startswith(td), VC.DATA_DIR
+            assert VC.TURNOVER_DIR.startswith(td), VC.TURNOVER_DIR
+            assert VC.LEDGER_CSV.startswith(td), VC.LEDGER_CSV
+            assert AC.DATA_DIR.startswith(td), AC.DATA_DIR
+            assert AC.ARCHIVE_DIR.startswith(td), AC.ARCHIVE_DIR
+            assert RS.KLINES.startswith(td), RS.KLINES
+            # ── ziyang：画像/台账/融合/军团/题材/知春路标签源，同树 ──
+            assert ZC.DATA_DIR.startswith(td), ZC.DATA_DIR
+            assert ZC.LEDGER_CSV.startswith(td), ZC.LEDGER_CSV
+            assert ZC.PROFILE_JSON.startswith(td), ZC.PROFILE_JSON
+            assert ZC.SEAT_TRADES_CSV.startswith(td), ZC.SEAT_TRADES_CSV
+            assert ZC.BARS_CACHE_PKL.startswith(td), ZC.BARS_CACHE_PKL
+            assert ZC.FUSION_DIR.startswith(td), ZC.FUSION_DIR
+            assert ZC.FUSION_PARTNER_DIR.startswith(td), ZC.FUSION_PARTNER_DIR
+            assert ZC.ARCHIVE_DIR.startswith(td), ZC.ARCHIVE_DIR
+            assert ZC.KAIYUAN_TRADES_CSV.startswith(td), ZC.KAIYUAN_TRADES_CSV
+            assert ZFU.fusion_json().startswith(td), ZFU.fusion_json()
+            assert ZFU.fusion_report().startswith(td), ZFU.fusion_report()
+            assert ZFU.partner_dir().startswith(td), ZFU.partner_dir()
+            assert ZLG.legion_json().startswith(td), ZLG.legion_json()
+            assert ZLG.relay_raw().startswith(td), ZLG.relay_raw()
+            assert ZSC._zcl_csv().startswith(td), ZSC._zcl_csv()
+            assert ZTH.feat_csv().startswith(td), ZTH.feat_csv()
+            assert ZTH.events_csv().startswith(td), ZTH.events_csv()
+            # ── vane premium11：模型工件与训练数据必须同树（B-4 的要害）──
+            assert str(PD.premium_dir()).startswith(td), PD.premium_dir()
+            assert str(PD.labels_csv()).startswith(td), PD.labels_csv()
+            assert str(PD.universe_dir()).startswith(td), PD.universe_dir()
+            assert str(PD.minute_dir()).startswith(td), PD.minute_dir()
+            assert VC.PREMIUM_MODEL_JSON.startswith(td), VC.PREMIUM_MODEL_JSON
+            assert os.path.dirname(VC.PREMIUM_MODEL_JSON) == str(PD.premium_dir()), \
+                "premium 模型工件与训练数据必须落在同一目录"
+            # ── 结构断言：这些模块不得再有「硬编码 out 相对路径」拼接 ──
+            for mod in (ZFU, ZLG, ZPR, ZSC, ZTH, PD):
+                src = inspect.getsource(mod)
+                assert '"out", "research"' not in src, (mod.__name__, "仍有硬编码 out 路径")
+                assert 'C.ROOT, "out"' not in src, (mod.__name__, "仍有硬编码 <ROOT>/out 路径")
+            assert outdir.current() == td
+        finally:
+            outdir.configure(prev_out)      # 还原入口前生效值（env/上层隔离均不破坏）
+    assert POOLS.POOL_ARCHIVE == os.path.join(prev_out, "archive", "pools")
+    assert VC.DATA_DIR == os.path.join(prev_out, "research", "vane")
+    assert AC.DATA_DIR == os.path.join(prev_out, "research", "auction")
+    # ziyang 的相对路径基准 = CWD（复审 B-11：此前按 ROOT 解析，与主工程分叉）
+    assert ZC.DATA_DIR == os.path.join(os.path.abspath(prev_out), "research", "ziyang"), \
+        ZC.DATA_DIR
+    print("PASS out_dir propagation")
+
+
+def test_bypass_sync_failure_visible_in_report():
+    """旁路模块失败必须看得见（第二批 P1-6）：报告里不能整节省略。
+
+    此前 pipeline.sync_bypass_modules 的兜底 except 只写 stdout → 交付物
+    report_latest.txt 里对应区块直接省略，读者分不清「今天没信号」与「模块挂了」。
+    """
+    import tempfile
+
+    import pipeline as PL
+    import report as rpt
+    import termstyle as _ts
+    d = dt.date(2026, 12, 1)
+    with tempfile.TemporaryDirectory() as td:
+        keep = PL._BYPASS_MODULES
+        PL._BYPASS_MODULES = (("坏模块", "__不存在的模块_xyz__", False),)
+        try:
+            PL.sync_bypass_modules(d, out_dir=td)
+        finally:
+            PL._BYPASS_MODULES = keep
+        with open(os.path.join(td, "sync_status.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        assert st["date"] == d.isoformat(), st
+        assert st["modules"]["__不存在的模块_xyz__"]["ok"] is False, st
+        # 主报告渲染出失败提示
+        txt, _, _ = rpt.write_report([], [], [], d, td, signal_only=True, ctx={})
+        with open(txt, encoding="utf-8") as f:
+            body = _ts.strip_ansi(f.read())
+        assert "旁路模块同步失败" in body, body[:2000]
+    print("PASS bypass sync failure visible in report")
+
+
+def test_analyzer_board_kline_not_serialized():
+    """概念板块日K：网络请求不得在全局锁内（第二批 P1-7）。
+
+    此前一个全局锁把 fetch 包在里面 → 8 只 2 板股分属 8 个板块时并发度 1.00
+    （实测墙钟 2.41s ≈ 串行下界 2.40s）。用 barrier 判定：4 个不同板块必须
+    同时进入 fetch 才过得去（串行化时直接超时）。
+    """
+    import threading
+
+    import analyzer as AN
+    barrier = threading.Barrier(4, timeout=5.0)
+
+    def _fetch(bk):
+        barrier.wait()                    # 4 个并发才过得去
+        return {"close": [1.0]}
+
+    keep = AN.fetch_board_closes
+    AN.fetch_board_closes = _fetch
+    ctx: dict = {}
+    try:
+        ths = [threading.Thread(target=AN._board_kline, args=(ctx, f"bk{i}"))
+               for i in range(4)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        assert len(ctx.get("_board_kline") or {}) == 4, ctx
+    except threading.BrokenBarrierError:
+        raise AssertionError("板块日K被串行化（全局锁内含网络请求）")
+    finally:
+        AN.fetch_board_closes = keep
+    print("PASS analyzer board kline concurrency")
+
+
+def test_vane_turnover_batch_write():
+    """换手库批量落盘（第二批 P1-8）：逐点写盘把当日整表重写一遍。
+
+    实测：先灌 5000 只，再做 8 只 × 20 日的单点回写 = 160 次整表重写 =
+    80 万行 I/O。批量接口把同一日的多点合并成一次写入。
+    """
+    import shutil
+    import tempfile
+
+    import vane.config as VC
+    import vane.turnover as VT
+    tmp = tempfile.mkdtemp()
+    keep_dir = VC.TURNOVER_DIR
+    keep_write = VT.fstore.write_csv
+    calls: list = []
+    VC.TURNOVER_DIR = tmp
+    VT._DAY_MEMO.clear()
+    VT._PENDING.clear()
+
+    def _counting_write(path, cols, rows, **kw):
+        calls.append(path)
+        return keep_write(path, cols, rows, **kw)
+
+    VT.fstore.write_csv = _counting_write
+    try:
+        VT.record_many({"2026-12-01": {f"6{i:05d}": 1.0 for i in range(50)}})
+        assert len(calls) == 1, calls
+        batch = {f"2026-12-{d:02d}": {f"60000{i}": 12.0 for i in range(8)}
+                 for d in range(2, 22)}
+        calls.clear()
+        VT.record_many(batch)
+        assert len(calls) == len(batch), (len(calls), len(batch))
+        for day, m in batch.items():
+            got = VT._read_day(day)
+            assert got["600000"] == 12.0 and len(got) == 8, (day, len(got))
+        # memo 与文件联动：写入后读到的就是新值
+        VT.record_many({"2026-12-02": {"600000": 33.0}})
+        assert VT._read_day("2026-12-02")["600000"] == 33.0
+    finally:
+        VT.fstore.write_csv = keep_write
+        VC.TURNOVER_DIR = keep_dir
+        VT._DAY_MEMO.clear()
+        VT._PENDING.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS vane turnover batch write")
+
+
+def test_http_guard_and_sina_https():
+    """出站守卫（第二批 P1-9）：新浪端点改 https + 主取数路径接入守卫。
+
+    新浪是快照的二级降级，产物直接驱动候选池与五维评分；此前明文 http 且
+    主取数路径不走守卫（中间人可注入任意快照行）。
+    """
+    import datasources.http as HTTP
+    import datasources.spot as SP
+    assert SP.SINA_COUNT_URL.startswith("https://"), SP.SINA_COUNT_URL
+    assert SP.SINA_LIST_URL.startswith("https://"), SP.SINA_LIST_URL
+    # 本机/内网地址必须被拒
+    for url in ("http://127.0.0.1/x", "http://localhost/x", "http://10.0.0.1/x",
+                "ftp://example.com/x"):
+        try:
+            HTTP.assert_public_url(url)
+            raise AssertionError("应拒绝出站地址: " + url)
+        except ValueError:
+            pass
+    print("PASS http guard + sina https")
+
+
+def test_http_guard_dns_jitter_retried():
+    """出站守卫：DNS 抖动必须在重试循环内（2026-12-02 复审 B-5）。
+
+    此前 `assert_public_url` 在 `_http_get_json` 的**重试循环之外**：
+    `socket.getaddrinfo` 一次失败即抛 ValueError → DNS 抖动被挡在重试之外
+    （实测：DNS 首失败 → getaddrinfo 只调 1 次、请求 0 次；对照组 DNS 正常、
+    请求失败 → 请求 3 次，重试生效）。而 `_host_is_public` 的 docstring 自称
+    「DNS 抖动是瞬时故障」——**意图与实现不符**。
+
+    本用例：DNS 首次失败、第二次成功 → 必须重试成功（getaddrinfo ≥2 次）。
+    """
+    import socket
+    import time as _time_mod
+
+    import datasources.http as HTTP
+
+    calls = {"dns": 0, "get": 0}
+    real_dns = socket.getaddrinfo
+    real_time = HTTP.time
+    real_get = HTTP._SESSION.get
+
+    class _TimeShim:
+        """只桩掉 sleep（免得测试等 FETCH_SLEEP），其余透传。"""
+
+        @staticmethod
+        def sleep(*_a, **_k):
+            pass
+
+        @staticmethod
+        def time():
+            return _time_mod.time()
+
+    def _dns(host, *a, **k):
+        calls["dns"] += 1
+        if calls["dns"] == 1:
+            raise socket.gaierror(8, "nodename nor servname")
+        return [(None, None, None, "", ("220.181.38.148", 0))]
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": {"klines": ["2026-11-20,1,2,3,4,5"]}}
+
+    def _get(url, **kw):
+        calls["get"] += 1
+        return _Resp()
+
+    HTTP._DNS_CACHE.clear()
+    try:
+        socket.getaddrinfo = _dns
+        HTTP.time = _TimeShim
+        HTTP._SESSION.get = _get
+        out = HTTP._http_get_json("https://dns-jitter.example.com/x", {},
+                                  referer="https://x/", retries=3)
+        assert out == {"klines": ["2026-11-20,1,2,3,4,5"]}, out
+        assert calls["dns"] >= 2, calls      # DNS 首失败后确实重试了
+        assert calls["get"] == 1, calls      # 只有 DNS 失败那一轮没发请求
+    finally:
+        socket.getaddrinfo = real_dns
+        HTTP.time = real_time
+        HTTP._SESSION.get = real_get
+        HTTP._DNS_CACHE.clear()
+    print("PASS http guard dns jitter retried")
+
+
+def test_calib_pvalue_df_switch():
+    """calib p 值自由度口径（第二批 P1-10）：默认沿用旧口径，开关可切 Student-t。
+
+    calib 与 auction 此前各算各的（正态近似 vs Student-t）：df=22 时 p 低估
+    12~37%、df=7 时低估 30~67%，在 q<0.10 的过线门下会误打 ★。但这是**有意
+    保留的旧口径**（脚注已披露、逐位一致是既有判读纪律），故默认不切，留开关。
+
+    2026-12-02 复审 B-7：本用例此前**同时**改了 `config.CALIB_PVALUE_DF` 与
+    `calib.features.CALIB_PVALUE_DF` 才通过 → **用测试掩盖了开关不可用**
+    （calib/features.py 用 `from config import CALIB_PVALUE_DF` 把值定格在导入
+    时刻，运行时改 config 无效；而文档口径是「改 config.py 后重跑」）。
+    现在 calib/features.py 改为运行时读 `config.CALIB_PVALUE_DF`，故本用例
+    **只改 config 那一处**即可观察到切换。
+    """
+    import config as C
+    from calib.features import _p_df
+    from calib.stats import two_sided_p
+    assert C.CALIB_PVALUE_DF is False, "默认必须沿用旧口径（正态近似）"
+    assert _p_df(10) is None
+    keep = C.CALIB_PVALUE_DF
+    C.CALIB_PVALUE_DF = True
+    try:
+        # 只改 config.CALIB_PVALUE_DF（不再改 calib.features 的模块属性）
+        assert _p_df(10) == 9, _p_df(10)
+        assert _p_df(1) is None, "配对日不足 → 退回正态近似"
+    finally:
+        C.CALIB_PVALUE_DF = keep
+    assert _p_df(10) is None, "还原后必须回到正态近似"
+    # 正态近似偏乐观：同样 t，Student-t 的 p 更大
+    assert two_sided_p(2.0, df=7) > two_sided_p(2.0)
+    assert two_sided_p(1.6449, df=7) > 0.10 > two_sided_p(1.6449)
+    print("PASS calib p-value df switch")
+
+
+def test_cache_split_parts():
+    """缓存分部件（第二批 P2-13）：spot/bars/results 各写各的 + 旧缓存作废。
+
+    此前整包一个 pkl：只改结果也要把 5000 行快照 + 全部日K 重写一遍，且同一次
+    运行内同一文件被读 2~3 次。分文件后各写各的，读侧按部件 memo。
+    """
+    import tempfile
+
+    import cache_store
+    with tempfile.TemporaryDirectory() as td:
+        d = dt.date(2026, 12, 1)
+        cache_store.save_spot(td, d, pd.DataFrame({"code": ["600001"]}))
+        cache_store.save_result(td, d, [{"code": "600001"}], [], [{"code": "600001"}],
+                                bars={"600001": pd.DataFrame({"close": [1.0]})})
+        files = sorted(os.listdir(os.path.join(td, "cache")))
+        assert "20261201.pkl" in files, files
+        assert "20261201.spot.pkl" in files, files
+        assert "20261201.bars.pkl" in files, files
+        got = cache_store.load(td, d)
+        assert got["spot"] is not None and got["results"] and got["bars"], got
+        assert got["version"] == cache_store.CACHE_VERSION
+        # 写结果不动快照（分文件的收益点）
+        mtime_before = os.path.getmtime(cache_store.spot_path(td, d))
+        cache_store.save_result(td, d, [{"code": "600002"}], [], [],
+                                bars={"600001": pd.DataFrame({"close": [1.0]})})
+        assert os.path.getmtime(cache_store.spot_path(td, d)) == mtime_before
+        assert cache_store.load(td, d)["results"][0]["code"] == "600002"
+        # 缓存目录里的日期可枚举（研究脚本按日期找最新缓存）
+        assert cache_store.cached_dates(td) == [d]
+    print("PASS cache split parts")
+
+
+def test_doctor_counts_low_price_sealed():
+    """封板判定走交易所涨停价（第二批 P1-5）：低价位真封板股不能被漏掉。
+
+    prev=1.03 → 交易所涨停价 1.13 → 涨幅 9.7087% < 9.9%（字面量口径会漏），
+    在体检里不算封板 → 假告警「主板快照封板 N 只 vs 池连板股 M 只」。
+    """
+    spot = pd.DataFrame({"code": ["600001"], "name": ["低价股"], "pct": [9.7087],
+                         "close": [1.13], "prev_close": [1.03], "turnover": [0.02]})
+    results = [{"code": "600001", "lianban": 2, "vol_ratio": 1.0}]
+    warns = pipeline.doctor_check(spot, results, {}, dt.date(2026, 12, 1))
+    assert not any("封板" in w for w in warns), warns
+    # 反证：真没封板时仍要告警（口径没被改坏）
+    flat = spot.assign(close=1.05)
+    warns = pipeline.doctor_check(flat, results, {}, dt.date(2026, 12, 1))
+    assert any("封板" in w for w in warns), warns
+    print("PASS doctor counts low-price sealed")
+
+
+def test_ziyang_limit_thresholds_single_source():
+    """涨停阈值（第二批 P2-11）：ziyang 内部归一 + 源文件里不再有字面量。"""
+    from pathlib import Path
+
+    import ziyang.config as ZC
+    import ziyang.scorer as ZS
+    assert ZC.ZT_GENE_APPROX == 9.5, ZC.ZT_GENE_APPROX
+    assert ZC.LIMIT_UP_APPROX == 9.8, ZC.LIMIT_UP_APPROX
+    assert ZS._ZT == ZC.ZT_GENE_APPROX, ZS._ZT
+    src_screen = Path(ZS.__file__).with_name("screen.py").read_text(encoding="utf-8")
+    assert "pc >= 9.5" not in src_screen, "screen.py 仍有涨停阈值字面量"
+    assert "C.ZT_GENE_APPROX" in src_screen
+    src_scorer = Path(ZS.__file__).read_text(encoding="utf-8")
+    assert "_ZT = 9.5" not in src_scorer, "scorer.py 仍有涨停阈值字面量"
+    # 复审#16：poolmodel/themed 的残留 9.5/9.8 字面量也接入单一源
+    import ziyang.themed as ZTH
+    src_pm = Path(ZS.__file__).with_name("poolmodel.py").read_text(encoding="utf-8")
+    assert ">= 9.5" not in src_pm, "poolmodel.py 仍有股性阈值字面量"
+    assert ZTH._TP_TOUCH_TH == ZC.ZT_GENE_APPROX, ZTH._TP_TOUCH_TH
+    assert ZTH._TP_SEAL_TH == ZC.LIMIT_UP_APPROX, ZTH._TP_SEAL_TH
+    print("PASS ziyang limit thresholds single source")
+
+
+def test_research_scan_universe_records():
+    """研究宇宙（第二批 P2-14）：5000 行快照不用 iterrows + 输出目录可配。"""
+    import inspect
+    import tempfile
+
+    import research_scan as RS
+    src = inspect.getsource(RS.universe)
+    assert ".iterrows(" not in src, "research_scan.universe 仍在用 iterrows"
+    with tempfile.TemporaryDirectory() as td:
+        d = dt.date(2026, 12, 1)
+        cache_store.save_spot(td, d, pd.DataFrame({
+            "code": ["600001", "300001", "600002"],
+            "name": ["甲", "乙", "ST丙"]}))
+        RS.set_out_dir(td)
+        try:
+            uni = RS.universe()
+        finally:
+            RS.set_out_dir("out")
+        assert ("600001", "甲") in uni, uni
+        assert all(not c.startswith("300") for c, _ in uni), uni
+        assert all("ST" not in n.upper() for _, n in uni), uni
+    print("PASS research_scan universe records")
+
+
+def test_cache_shard_generation_consistency():
+    """分片代际一致性（复审#1）：第二次写失败不得形成「新主文件 + 旧分片」。
+
+    save_spot/save_result 此前先写主文件、后写分片：第二次写失败/进程被杀时
+    load() 把新主文件与旧分片合并，cache_is_valid 只看主文件 → 旧快照/旧日K
+    被静默当成新缓存复用。现在分片带唯一代际号 gen、主文件是提交点（最后写，
+    manifest 记 spot_gen/bars_gen），读端拒收代际不符的分片；主文件缺失 =
+    该日从未提交，孤儿分片不认领。
+    """
+    import tempfile
+    from unittest import mock
+
+    import cache_store as CS
+    import fstore
+    from datasources.spot import cache_is_valid
+
+    d = dt.date(2026, 12, 1)
+    real_write = fstore.write_pkl
+
+    def fail_main(path, data):
+        if os.path.basename(path) == f"{d:%Y%m%d}.pkl":
+            raise OSError("磁盘满（注入）")
+        return real_write(path, data)
+
+    with tempfile.TemporaryDirectory() as td:
+        # ① 首次写：分片落地、主文件写失败 → 该日未提交，孤儿分片不认领
+        with mock.patch.object(fstore, "write_pkl", side_effect=fail_main):
+            try:
+                CS.save_spot(td, d, pd.DataFrame({"code": ["600001"]}))
+                raise AssertionError("主文件写失败应冒泡")
+            except OSError:
+                pass
+        CS._MEMO.clear()                     # 排除 memo 假象，强制从磁盘读
+        assert CS.load(td, d) == {}, "孤儿分片不得被当成缓存"
+        assert not cache_is_valid(CS.load(td, d), d)
+
+        # ② 正常提交：spot/bars/results 齐全且有效
+        CS.save_spot(td, d, pd.DataFrame({"code": ["600001"]}))
+        CS.save_result(td, d, [{"code": "600001"}], [], [],
+                       bars={"600001": pd.DataFrame({"close": [1.0]})})
+        got = CS.load(td, d)
+        assert got["spot"] is not None and got["bars"] and got["results"], got
+        assert cache_is_valid(got, d)
+
+        # ③ 快照更新：新分片落地、主文件写失败 → 新快照被拒收（触发重拉），
+        #    日K 代际未变仍认领，旧结果（旧主文件）保留
+        with mock.patch.object(fstore, "write_pkl", side_effect=fail_main):
+            try:
+                CS.save_spot(td, d, pd.DataFrame({"code": ["600002"]}))
+                raise AssertionError("主文件写失败应冒泡")
+            except OSError:
+                pass
+        CS._MEMO.clear()
+        got = CS.load(td, d)
+        assert got.get("spot") is None, "新分片代际不符必须拒收"
+        assert got.get("bars"), "日K代际未变，应仍认领"
+        assert got["results"][0]["code"] == "600001", got["results"]
+        # fetch_spot 的复用条件 = 有效缓存 + spot 在场 → 此处必须走重拉
+        assert not (cache_is_valid(got, d) and got.get("spot") is not None)
+
+        # ④ 结果更新：新日K分片落地、主文件写失败 → 新日K被拒收
+        with mock.patch.object(fstore, "write_pkl", side_effect=fail_main):
+            try:
+                CS.save_result(td, d, [{"code": "600003"}], [], [],
+                               bars={"600001": pd.DataFrame({"close": [2.0]})})
+                raise AssertionError("主文件写失败应冒泡")
+            except OSError:
+                pass
+        CS._MEMO.clear()
+        got = CS.load(td, d)
+        assert got.get("bars") is None, "新日K分片代际不符必须拒收"
+        assert got["results"][0]["code"] == "600001", got["results"]
+
+        # ⑤ 恢复后正常写：成功提交重新认领分片（没把正常路径改坏）
+        CS.save_spot(td, d, pd.DataFrame({"code": ["600009"]}))
+        CS.save_result(td, d, [{"code": "600009"}], [], [],
+                       bars={"600001": pd.DataFrame({"close": [3.0]})})
+        got = CS.load(td, d)
+        assert got["spot"] is not None and got["bars"] and got["results"], got
+        assert got["results"][0]["code"] == "600009"
+    print("PASS cache shard generation consistency")
+
+
+def test_spot_save_failure_invalidates_commit():
+    """快照落盘失败必须使本次提交整体失效（复审#1 生产链）。
+
+    此前 fetch_spot 吞掉 save_spot 异常继续返回 df，pipeline 随后无条件
+    save_result，把新结果与旧/缺快照提交成「有效缓存」，下次运行静默复用。
+    现在：① save_spot 失败上抛（不再被吞，运行显式失败、保留上次好缓存）；
+    ② 残留孤儿分片使 cache_is_valid 拒绝命中（manifest 引用 spot_gen 但分片
+    缺失/错代）。穿过真实 fetch_spot → save_spot 链，非仅 load() 孤立断言。
+    """
+    import tempfile
+    from unittest import mock
+
+    import cache_store as CS
+    import datasources.spot as SP
+    import fstore
+
+    d = dt.date(2026, 12, 1)
+    real_write = fstore.write_pkl
+    big = pd.DataFrame({"code": [f"6000{i:02d}" for i in range(120)]})
+
+    def fail_spot(path, data):
+        if os.path.basename(path) == f"{d:%Y%m%d}.spot.pkl":
+            raise OSError("磁盘满（注入 .spot.pkl）")
+        return real_write(path, data)
+
+    def fail_main(path, data):
+        if os.path.basename(path) == f"{d:%Y%m%d}.pkl":
+            raise OSError("磁盘满（注入主文件）")
+        return real_write(path, data)
+
+    with tempfile.TemporaryDirectory() as td:
+        # 旧的有效缓存（已提交：old 结果 + old 快照）
+        CS.save_spot(td, d, pd.DataFrame({"code": ["600000"]}))
+        CS.save_result(td, d, [{"code": "600000", "marker": "old"}], [], [])
+        CS._MEMO.clear()
+        old = CS.load(td, d)
+        assert SP.cache_is_valid(old, d) and old.get("spot") is not None
+
+        # 场景A：.spot.pkl 写失败 → fetch_spot(force=True) 必须上抛，不得吞掉
+        with mock.patch.object(fstore, "write_pkl", side_effect=fail_spot), \
+             mock.patch.object(SP, "_spot_em_direct", return_value=big), \
+             mock.patch.object(SP, "_normalize_spot", side_effect=lambda x: x):
+            try:
+                SP.fetch_spot(d, cache_dir=td, force=True)
+                raise AssertionError("save_spot 失败必须上抛，不得被吞继续返回 df")
+            except OSError:
+                pass
+        CS._MEMO.clear()
+        # 旧提交点未被污染：仍是 old 结果 + old 快照且有效（refresh 失败保留好缓存）
+        got = CS.load(td, d)
+        assert got["results"][0]["marker"] == "old", got
+        assert got.get("spot") is not None and SP.cache_is_valid(got, d)
+
+        # 场景B：spot 分片写成功但主文件写失败 → 孤儿新分片 + 旧主文件。
+        # 下次运行 cache_is_valid 必须拒绝（spot_gen 指向已被覆盖的分片）。
+        with mock.patch.object(fstore, "write_pkl", side_effect=fail_main), \
+             mock.patch.object(SP, "_spot_em_direct", return_value=big), \
+             mock.patch.object(SP, "_normalize_spot", side_effect=lambda x: x):
+            try:
+                SP.fetch_spot(d, cache_dir=td, force=True)
+                raise AssertionError("save_spot 主文件写失败必须上抛")
+            except OSError:
+                pass
+        CS._MEMO.clear()
+        got = CS.load(td, d)
+        assert got.get("spot") is None, "错代分片必须拒收"
+        assert not SP.cache_is_valid(got, d), "manifest 引用缺失分片 → 不得判有效命中"
+    print("PASS spot save failure invalidates commit")
+
+
+def test_partial_spot_result_not_committed():
+    """partial 快照的结果不得提交主文件（复审#1 partial 分支）。
+
+    fetch_spot 对 attrs["partial"]=True 不写 spot 分片但仍返回 DataFrame，
+    pipeline 此前无条件 save_result：① 有旧完整缓存时继承旧 spot_gen →
+    「partial 新结果 + 旧快照 + 新时间戳」的有效缓存；② 首次 partial 运行写出
+    无 spot_gen 的纯结果缓存，cache_is_valid 仍放行、下次直接命中不自愈。
+    现在 partial 一律不提交结果主文件（上一次已提交的好缓存原样保留）。
+    """
+    import tempfile
+    from unittest import mock
+
+    import cache_store as CS
+    import datasources.spot as SP
+    import pipeline as PL
+
+    d = dt.date(2026, 12, 1)
+    partial = pd.DataFrame({"code": [f"6000{i:02d}" for i in range(120)]})
+    partial.attrs["partial"] = True
+
+    def run_partial(td):
+        with mock.patch.object(SP, "_spot_em_direct", return_value=partial), \
+             mock.patch.object(SP, "_normalize_spot", side_effect=lambda x: x), \
+             mock.patch.object(PL, "guard_intraday", return_value=None), \
+             mock.patch.object(PL, "candidates_from_spot",
+                               return_value=[{"code": "600001"}]), \
+             mock.patch.object(PL, "assemble_market_context",
+                               return_value=({}, {})), \
+             mock.patch.object(PL, "analyze_all",
+                               return_value=([{"code": "600001",
+                                               "marker": "new"}], [])), \
+             mock.patch.object(PL, "doctor_check", return_value=[]):
+            return PL.run_day(d, d, td, workers=1, refresh=True, calendar=[d])
+
+    with tempfile.TemporaryDirectory() as td:
+        # 场景A：已有旧的完整提交（old 结果 + old 快照）
+        CS.save_spot(td, d, pd.DataFrame({"code": ["600000"]}))
+        CS.save_result(td, d, [{"code": "600000", "marker": "old"}], [], [])
+        CS._MEMO.clear()
+        old = CS.load(td, d)
+        assert SP.cache_is_valid(old, d) and old.get("spot") is not None
+        res, _, _, _ = run_partial(td)
+        assert res[0]["marker"] == "new", "本次仍应照常出结果（只是不落缓存）"
+        CS._MEMO.clear()
+        got = CS.load(td, d)
+        assert got["results"][0]["marker"] == "old", \
+            "partial 结果不得提交，旧提交点须原样保留"
+        assert got["ts"] == old["ts"] and got["spot_gen"] == old["spot_gen"], \
+            "不得形成「新结果 + 旧快照 + 新时间戳」的混合缓存"
+        assert got.get("spot") is not None and SP.cache_is_valid(got, d)
+
+    with tempfile.TemporaryDirectory() as td:
+        # 场景B：空缓存首次 partial 运行 → 不得写出无 spot_gen 的纯结果缓存
+        run_partial(td)
+        CS._MEMO.clear()
+        got = CS.load(td, d)
+        assert not got.get("results"), f"partial 首次运行不得提交结果: {got}"
+        assert not SP.cache_is_valid(got, d), "缺快照的结果缓存不得判有效命中"
+    print("PASS partial spot result not committed")
+
+
+def test_work_env_outdir_full_tree():
+    """work.py + WSD_OUT_DIR 必须整树下发（复审#2）。
+
+    outdir.current() 只解析路径，configure() 才下发到各硬编码模块。此前
+    work 用 current → WSD_OUT_DIR 下主缓存/报告写进自定义目录，但池存档/
+    日历副本/vane/auction/ziyang/research_scan 仍写默认 out，继续污染默认
+    生产树。子进程验证（work 的 OUT_DIR 在 import 时定型，进程内改 env 无效）。
+    """
+    import subprocess
+    import tempfile
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with tempfile.TemporaryDirectory() as td:
+        script = (
+            "import os\n"
+            "import work\n"
+            "import datasources.pools as P, datasources.calendar as C\n"
+            "import vane.config as V, auction.config as A, ziyang.config as Z\n"
+            "import research_scan as R, outdir\n"
+            f"td = {td!r}\n"
+            "assert work.OUT_DIR == td, work.OUT_DIR\n"
+            "assert outdir.current() == td\n"
+            "for p in (P.POOL_ARCHIVE, C.CALENDAR_FILE, V.DATA_DIR,\n"
+            "          V.TURNOVER_DIR, V.LEDGER_CSV, A.DATA_DIR, Z.DATA_DIR,\n"
+            "          Z.LEDGER_CSV, R.KLINES):\n"
+            "    assert os.path.abspath(p).startswith(os.path.abspath(td)), p\n"
+            "print('OK')\n"
+        )
+        env = dict(os.environ, WSD_OUT_DIR=td, PYTHONIOENCODING="utf-8")
+        r = subprocess.run([sys.executable, "-c", script], check=False,
+                           cwd=root, env=env,
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=180)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        assert "OK" in r.stdout, r.stdout
+    print("PASS work env out_dir full tree")
+
+
+def test_vane_pool_parse_failure_is_not_empty_pool():
+    """非空 raw 但 0 行解析 = 格式漂移（复审#3）：必须放弃当日登记。
+
+    此前该情形与「合法空池」混记 empty_pool_days、不计缺日 → 板数 B 被低估，
+    真 4/5 板股不进候选、永久漏记不可改写的台账。只有 raw == [] 才是合法
+    空池（历史日记 empty_pool_days、不计缺日）。当日池取不到（含合法空池）
+    沿用既定口径：结构化 error 放弃登记——复审#3 明确「今日空池已有结构化
+    error 并放弃登记，本条仅针对历史日非空坏格式」；当日若改登记空名单，会在
+    ledger.register(regen_same_day=True, picks=[]) 下抹掉当日早先登记。
+    """
+    import vane.screen as VS
+    dates = [dt.date(2026, 11, x) for x in range(9, 14)]
+    iso = [d.isoformat() for d in dates]
+    today = dates[-1]
+    bad_day, today_ymd = iso[1], iso[4].replace("-", "")
+
+    def raw(code, name, lb=1):
+        return {"c": code, "n": name, "p": 12340, "zdp": 9.97, "amount": 8e7,
+                "hs": 500.0, "lbc": lb, "fbt": 93100, "fund": 1.6e8,
+                "hybk": "测试业", "ltsz": 5e9}
+
+    pools = {iso[4]: [raw("600001", "甲一", 4)], iso[3]: [raw("600001", "甲一", 3)],
+             iso[2]: [raw("600001", "甲一", 2)], iso[0]: [raw("600001", "甲一", 1)]}
+    ymd = {k.replace("-", ""): v for k, v in pools.items()}
+    keep = (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
+            VS._window_days)
+    VS.parse_pool = data_source.parse_pool
+    VS._window_days = lambda td, w=20: (dates, True)
+    VS.trade_calendar = lambda: dates
+    VS.pool_status = lambda kind, d: "ok"
+    try:
+        # ① 历史日非空 raw、全部行格式坏（缺 c / 代码非法）→ 真故障，放弃登记
+        ymd[bad_day.replace("-", "")] = [{"n": "格式漂移", "p": 12340},
+                                         {"c": "not-a-code", "n": "x"}]
+        VS.pool_raw = lambda kind, d: (ymd.get(d) if kind == "zt" else [])
+        built = VS.build_rows(today)
+        assert built.get("error"), built
+        assert bad_day in built["fail_days"], built
+        assert bad_day in built["miss_days"], built
+        assert bad_day not in built["empty_pool_days"], built
+        # ② 当日 raw == []：合法空池仍记 empty_pool_days（不计缺日/故障），
+        #    但当日池取不到 → 结构化 error 放弃登记（复审#3 既定口径；不得
+        #    登记空名单，否则 regen_same_day=True 会抹掉当日早先登记）
+        ymd[bad_day.replace("-", "")] = [raw("600001", "甲一", 3)]
+        ymd[today_ymd] = []
+        built = VS.build_rows(today)
+        assert built.get("error"), built
+        assert iso[4] in built["empty_pool_days"], built
+        assert iso[4] not in built["miss_days"], built
+        assert iso[4] not in built["fail_days"], built
+    finally:
+        (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
+         VS._window_days) = keep
+    print("PASS vane pool parse failure is not empty pool")
+
+
+def test_pool_raw_positive_tc_empty_is_failure():
+    """历史 pool=[]/不足 但 tc>0 = 取数失败，不是合法空池（复审#5）。
+
+    此前重试+存档合并后仍 0/tc 只打印告警、返回 [] 且 status=ok → 历史日进
+    empty_pool_days、板数低估、台账永久漏记。现在 tc>0 且不足 → None+error
+    （screen 计 fail_days 放弃）；只有 tc==0 才是合法空池；盘中预览 partial 照常。
+    """
+    import shutil
+    import tempfile
+
+    import datasources.pools as P
+    import vane.screen as VS
+
+    def row(c, lb=1):
+        return {"c": c, "n": "票" + c[-2:], "p": 12340, "zdp": 9.97,
+                "amount": 8e7, "hs": 500.0, "lbc": lb, "fbt": 93100,
+                "fund": 1.6e8, "hybk": "测试业", "ltsz": 5e9}
+
+    tmp = tempfile.mkdtemp()
+    keepP = (P.POOL_ARCHIVE, P._http_get_json, P._is_intraday)
+    P.POOL_ARCHIVE = os.path.join(tmp, "pools")
+    P._is_intraday = lambda date: False
+    try:
+        # ① 历史 0/tc → None + error（不是合法空池）
+        P._http_get_json = lambda *a, **k: {"pool": [], "tc": 3}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        assert P.pool_raw("zt", "20261110") is None
+        assert P.pool_status("zt", "20261110") == "error"
+        # ② 历史 partial 1/3（重取仍不足）→ None + error
+        P._http_get_json = lambda *a, **k: {"pool": [row("600001")], "tc": 3}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        assert P.pool_raw("zt", "20261111") is None
+        assert P.pool_status("zt", "20261111") == "error"
+        # ③ tc==0 → 合法空池 [] + ok
+        P._http_get_json = lambda *a, **k: {"pool": [], "tc": 0}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        assert P.pool_raw("zb", "20261112") == []
+        assert P.pool_status("zb", "20261112") == "ok"
+        # ④ 盘中预览 partial 1/3 → 照常返回（不追完整、不判失败）
+        P._is_intraday = lambda date: True
+        P._http_get_json = lambda *a, **k: {"pool": [row("600001")], "tc": 3}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        got = P.pool_raw("zt", "20261125")
+        assert got is not None and len(got) == 1, got
+    finally:
+        P.POOL_ARCHIVE, P._http_get_json, P._is_intraday = keepP
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ⑤ 穿过真实 screen.build_rows：历史 0/tc 日进 fail_days（非 empty_pool_days）
+    dates = [dt.date(2026, 11, x) for x in range(9, 14)]
+    iso = [d.isoformat() for d in dates]
+    today = dates[-1]
+    bad_iso, bad_ymd = iso[1], iso[1].replace("-", "")
+    tmp2 = tempfile.mkdtemp()
+    keepP2 = (P.POOL_ARCHIVE, P._http_get_json, P._is_intraday)
+    keepV = (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
+             VS._window_days)
+    P.POOL_ARCHIVE = os.path.join(tmp2, "pools")
+    P._is_intraday = lambda date: False
+
+    def fake(url, params, referer, timeout=6, retries=None, fresh=False):
+        if params["date"] == bad_ymd:
+            return {"pool": [], "tc": 3}
+        return {"pool": [row("600001", 1)], "tc": 1}
+
+    P._http_get_json = fake
+    P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+    VS.pool_raw = P.pool_raw
+    VS.pool_status = P.pool_status
+    VS.parse_pool = data_source.parse_pool
+    VS._window_days = lambda td, w=20: (dates, True)
+    VS.trade_calendar = lambda: dates
+    try:
+        built = VS.build_rows(today)
+        assert built.get("error"), built
+        assert bad_iso in built["fail_days"], built
+        assert bad_iso in built["miss_days"], built
+        assert bad_iso not in built["empty_pool_days"], built
+    finally:
+        P.POOL_ARCHIVE, P._http_get_json, P._is_intraday = keepP2
+        (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
+         VS._window_days) = keepV
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        shutil.rmtree(tmp2, ignore_errors=True)
+    print("PASS pool raw positive tc empty is failure")
+
+
+def test_pool_raw_empty_pool_needs_explicit_tc_zero():
+    """历史空池只有**明确 tc==0** 才合法（复审#4 tc 缺失口径）。
+
+    不完整检查此前要求 tc is not None and tc>0，于是历史 {"pool": []} 且 tc
+    缺失/空串/非数字（解析为 None）绕过失败分支，被记忆化为 status=ok →
+    screen 记入 empty_pool_days，把「接口没给总数」当成「当日确认无涨停」。
+    现在 n_merged==0 且 tc!=0 一律 None+error；盘中 preview 分支不变。
+    """
+    import shutil
+    import tempfile
+
+    import datasources.pools as P
+    import vane.screen as VS
+
+    def row(c, lb=1):
+        return {"c": c, "n": "票" + c[-2:], "p": 12340, "zdp": 9.97,
+                "amount": 8e7, "hs": 500.0, "lbc": lb, "fbt": 93100,
+                "fund": 1.6e8, "hybk": "测试业", "ltsz": 5e9}
+
+    tmp = tempfile.mkdtemp()
+    keepP = (P.POOL_ARCHIVE, P._http_get_json, P._is_intraday)
+    P.POOL_ARCHIVE = os.path.join(tmp, "pools")
+    P._is_intraday = lambda date: False
+    try:
+        # ①②③ tc 缺失 / 空串 / 非数字 + 空池 → None + error
+        for i, payload in enumerate(({"pool": []},
+                                     {"pool": [], "tc": ""},
+                                     {"pool": [], "tc": "abc"})):
+            P._http_get_json = lambda *a, _p=payload, **k: _p
+            P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+            day = f"2026111{i}"
+            assert P.pool_raw("zt", day) is None, payload
+            assert P.pool_status("zt", day) == "error", payload
+        # ④ 明确 tc==0 仍是合法空池（口径没被改坏）
+        P._http_get_json = lambda *a, **k: {"pool": [], "tc": 0}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        assert P.pool_raw("zt", "20261114") == []
+        assert P.pool_status("zt", "20261114") == "ok"
+        # ⑤ 有行但 tc 缺失：无法核对完整性，照常返回（不是空池分支）
+        P._http_get_json = lambda *a, **k: {"pool": [row("600001")]}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        got = P.pool_raw("zt", "20261115")
+        assert got is not None and len(got) == 1, got
+        # ⑥ 盘中预览：空池照常返回（live 不追完整）
+        P._is_intraday = lambda date: True
+        P._http_get_json = lambda *a, **k: {"pool": []}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        assert P.pool_raw("zt", "20261125") == []
+    finally:
+        P.POOL_ARCHIVE, P._http_get_json, P._is_intraday = keepP
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ⑦ 穿过真实 screen.build_rows：tc 缺失的空池日进 fail_days（非 empty_pool_days）
+    dates = [dt.date(2026, 11, x) for x in range(9, 14)]
+    iso = [d.isoformat() for d in dates]
+    today = dates[-1]
+    bad_iso, bad_ymd = iso[1], iso[1].replace("-", "")
+    tmp2 = tempfile.mkdtemp()
+    keepP2 = (P.POOL_ARCHIVE, P._http_get_json, P._is_intraday)
+    keepV = (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
+             VS._window_days)
+    P.POOL_ARCHIVE = os.path.join(tmp2, "pools")
+    P._is_intraday = lambda date: False
+
+    def fake(url, params, referer, timeout=6, retries=None, fresh=False):
+        if params["date"] == bad_ymd:
+            return {"pool": []}                  # tc 缺失
+        return {"pool": [row("600001", 1)], "tc": 1}
+
+    P._http_get_json = fake
+    P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+    VS.pool_raw = P.pool_raw
+    VS.pool_status = P.pool_status
+    VS.parse_pool = data_source.parse_pool
+    VS._window_days = lambda td, w=20: (dates, True)
+    VS.trade_calendar = lambda: dates
+    try:
+        built = VS.build_rows(today)
+        assert built.get("error"), built
+        assert bad_iso in built["fail_days"], built
+        assert bad_iso not in built["empty_pool_days"], built
+    finally:
+        P.POOL_ARCHIVE, P._http_get_json, P._is_intraday = keepP2
+        (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
+         VS._window_days) = keepV
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        shutil.rmtree(tmp2, ignore_errors=True)
+    print("PASS pool raw empty pool needs explicit tc zero")
+
+
+def test_http_fresh_drops_pool_on_all_paths():
+    """fresh=True 成功/无数据路径也必须清连接池（复审#4）。
+
+    此前只有重试耗尽路径清池：成功返回与 EmptyDataError 都在
+    _drop_pooled_connections 之前直接退出 → keep-alive 连接被下一次 fresh
+    请求复用，「换连接才算独立观测」失效（东财不同连接返回不同历史快照的
+    场景下反复拿到同一份不完整快照）。用「每次请求前池必须为空」判定。
+    """
+    import time as _time_mod
+
+    import datasources.http as HTTP
+
+    url = "https://push2ex.eastmoney.com/getTopicZTPool"
+    params, ref = {"date": "20261201"}, "https://quote.eastmoney.com/ztb/detail"
+
+    class _Resp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _TimeShim:
+        @staticmethod
+        def sleep(*_a, **_k):
+            pass
+
+        @staticmethod
+        def time():
+            return _time_mod.time()
+
+    seen: list = []
+    sess = HTTP._fresh_session()
+    real_get, real_guard, real_time = sess.get, HTTP.assert_public_url, HTTP.time
+
+    def _mk_get(payload):
+        def _get(u, **kw):
+            pm = sess.get_adapter(u).poolmanager
+            seen.append(len(pm.pools))       # 独立观测必须从空池开始
+            pm.connection_from_url(u)        # 模拟 keep-alive 建池
+            if isinstance(payload, Exception):
+                raise payload
+            return _Resp(payload)
+        return _get
+
+    HTTP.assert_public_url = lambda u: None
+    HTTP.time = _TimeShim
+    try:
+        # ① 两次成功调用：第二次开始前池必须已清空
+        sess.get = _mk_get({"data": {"pool": []}})
+        HTTP._http_get_json(url, params, referer=ref, fresh=True)
+        HTTP._http_get_json(url, params, referer=ref, fresh=True)
+        assert seen == [0, 0], seen
+        # ② EmptyDataError 抛出后池也要清掉
+        seen.clear()
+        sess.get = _mk_get({"data": None})
+        try:
+            HTTP._http_get_json(url, params, referer=ref, fresh=True)
+            raise AssertionError("应抛 EmptyDataError")
+        except HTTP.EmptyDataError:
+            pass
+        sess.get = _mk_get({"data": {"pool": []}})
+        HTTP._http_get_json(url, params, referer=ref, fresh=True)
+        assert seen == [0, 0], seen
+        # ③ 重试耗尽（2 次失败）后池同样清掉。同一次调用内的重试允许复用
+        #    连接（重试的是同一次观测）；契约是**下一次调用**开始前池为空
+        seen.clear()
+        sess.get = _mk_get(ConnectionError("断连（注入）"))
+        try:
+            HTTP._http_get_json(url, params, referer=ref, fresh=True, retries=2)
+            raise AssertionError("应抛 ConnectionError")
+        except ConnectionError:
+            pass
+        sess.get = _mk_get({"data": {"pool": []}})
+        HTTP._http_get_json(url, params, referer=ref, fresh=True)
+        assert seen[0] == 0 and seen[-1] == 0, seen
+    finally:
+        sess.get = real_get
+        HTTP.assert_public_url = real_guard
+        HTTP.time = real_time
+        HTTP.close_sessions()
+    print("PASS http fresh drops pool on all paths")
+
+
+def test_sync_status_structured_failure():
+    """结构化同步状态（复审#5）：错误字符串不得记成 ok:true。
+
+    vane/auction 的 daily_sync 用普通字符串报告失败（「风向标：…放弃」
+    「竞价采集⚠…」），pipeline 此前对任何正常返回一律记 ok:true →
+    sync_status.json 与主报告把失败当成功。现在模块返回 SyncMsg（str 子类）
+    携带 ok/error 属性，pipeline 读属性判定、不解析字符串措辞；普通字符串
+    返回（紫阳）仍按成功。失败提示行不得撑破 100 显示列版面。
+    """
+    import tempfile
+    import types
+
+    import pipeline as PL
+    import termstyle as _ts
+    from syncmsg import SyncMsg
+
+    d = dt.date(2026, 12, 1)
+    fake = types.ModuleType("__fake_vane__")
+    fake.daily_sync = lambda td, **kw: SyncMsg(
+        "风向标：窗口内涨停池取数失败（2026-11-30）——本次筛选放弃、不登记（可重试）",
+        ok=False, error="窗口内涨停池取数失败（2026-11-30）")
+    ok_mod = types.ModuleType("__fake_ok_mod__")
+    ok_mod.daily_sync = lambda td, **kw: SyncMsg("竞价采集：正常", ok=True)
+    plain = types.ModuleType("__fake_plain_mod__")
+    plain.daily_sync = lambda td, **kw: "紫阳同步：正常（普通字符串）"
+    keep = PL._BYPASS_MODULES
+    for m in (fake, ok_mod, plain):
+        sys.modules[m.__name__] = m
+    with tempfile.TemporaryDirectory() as td:
+        PL._BYPASS_MODULES = (("风向标", fake.__name__, False),
+                              ("竞价采集", ok_mod.__name__, False),
+                              ("紫阳", plain.__name__, False))
+        try:
+            PL.sync_bypass_modules(d, out_dir=td)
+        finally:
+            PL._BYPASS_MODULES = keep
+            for m in (fake, ok_mod, plain):
+                sys.modules.pop(m.__name__, None)
+        with open(os.path.join(td, "sync_status.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        assert st["modules"][fake.__name__]["ok"] is False, st
+        assert "取数失败" in st["modules"][fake.__name__]["error"], st
+        assert st["modules"][ok_mod.__name__]["ok"] is True, st
+        assert st["modules"][plain.__name__]["ok"] is True, st
+        txt, _, _ = rpt.write_report([], [], [], d, td, signal_only=True, ctx={})
+        with open(txt, encoding="utf-8") as f:
+            body = _ts.strip_ansi(f.read())
+        assert "旁路模块同步失败" in body, body[:2000]
+        for line in body.splitlines():
+            assert _ts.disp_width(line) <= 100, line
+    print("PASS sync status structured failure")
+
+
+def test_ziyang_auction_degraded_sync_status():
+    """紫阳捕获式降级 / 竞价空日历必须记 ok:false（复审#5 生产链）。
+
+    此前 ziyang.daily_sync 把画像/THS/特征/军团/核验异常捕获后只打印，返回
+    普通 str；auction 空日历也返回普通 str → pipeline 兜底 ok:true，
+    sync_status.json/主报告分不清「正常完成」与「带降级/未采集完成」。
+    现在两者返回 SyncMsg(ok=False)，穿过真实 pipeline.sync_bypass_modules。
+    """
+    import contextlib
+    import tempfile
+    from unittest import mock
+
+    import auction
+    import data_source as DS
+    import pipeline as PL
+    import ziyang
+    import ziyang.config as ZC
+    import ziyang.fusion as ZF
+    import ziyang.ledger as ZL
+    import ziyang.legion as ZG
+    import ziyang.profile as ZP
+    import ziyang.screen as ZS
+    import ziyang.seatdata as ZD
+    import ziyang.themed as ZT
+    from syncmsg import SyncMsg
+
+    d = dt.date(2026, 12, 1)
+
+    # ① 竞价空日历：直接调用 → 结构化失败（此前普通 str 被记 ok:true）
+    m1 = auction.daily_sync(d, calendar=[])
+    assert isinstance(m1, SyncMsg) and m1.ok is False, m1
+    assert m1.error, m1
+
+    fixed_now = dt.datetime(2026, 12, 1, 16, 0)
+    keep_mods = PL._BYPASS_MODULES
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as es:
+        for mod, name, val in (
+            (ZD, "last_trade_date", d), (ZD, "now_cn", fixed_now),
+            (ZD, "update_seat_trades", []), (ZD, "fetch_snapshot_any", {}),
+            (ZD, "load_bars_cache", {}), (ZD, "float_shares_map", {}),
+            (ZD, "industry_map", {}), (ZP, "build_profile", {"eve": {}}),
+            (ZS, "predict", {"trade_date": d, "predictions": [], "all": []}),
+            (ZL, "register", "登记0只"), (ZG, "daily_tick", "军团正常"),
+        ):
+            es.enter_context(mock.patch.object(mod, name, return_value=val))
+        for mod, name in ((ZD, "save_bars_cache"), (ZD, "snapshot_ths_pool"),
+                          (ZT, "build_features"), (ZF, "ensure_partner_trades")):
+            es.enter_context(mock.patch.object(mod, name, return_value=None))
+        es.enter_context(mock.patch.object(
+            ZL, "verify", side_effect=RuntimeError("核验源不可达")))
+        es.enter_context(mock.patch.object(DS, "trade_calendar", return_value=[]))
+        es.enter_context(mock.patch.object(ZC, "DATA_DIR", td))
+
+        # ② 紫阳：核验抛错被捕获 → 带降级完成 → SyncMsg(ok=False)
+        m2 = ziyang.daily_sync(d)
+        assert isinstance(m2, SyncMsg) and m2.ok is False, m2
+        assert "核验失败" in (m2.error or ""), m2.error
+
+        # ③ 穿过真实 pipeline.sync_bypass_modules → sync_status.json ok:false
+        PL._BYPASS_MODULES = (("紫阳", "ziyang", False),
+                              ("竞价采集", "auction", True))
+        try:
+            PL.sync_bypass_modules(d, calendar=None, out_dir=td)
+        finally:
+            PL._BYPASS_MODULES = keep_mods
+        with open(os.path.join(td, "sync_status.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        assert st["modules"]["ziyang"]["ok"] is False, st
+        assert st["modules"]["auction"]["ok"] is False, st
+    print("PASS ziyang/auction degraded sync status")
+
+
+def test_ziyang_internal_degradation_and_empty_calendar():
+    """内部吞掉的降级也要记 ok:false；显式空日历必须下传（复审#5）。
+
+    此前只有**抛异常**的失败进 degraded：snapshot_ths_pool 失败返回 None、
+    ensure_partner_trades 单成员失败后继续、legion 评审把拉取失败记 skip 后
+    返回普通摘要 —— 这三类内部降级 daily_sync 收不到，仍返回 ok=True。
+    另外 pipeline 用 `if calendar` 判断，显式 calendar=[] 被当「没给」丢掉。
+    """
+    import contextlib
+    import tempfile
+    from unittest import mock
+
+    import pipeline as PL
+    import ziyang
+    import ziyang.config as ZC
+    import ziyang.fusion as ZF
+    import ziyang.ledger as ZL
+    import ziyang.legion as ZG
+    import ziyang.profile as ZP
+    import ziyang.screen as ZS
+    import ziyang.seatdata as ZD
+    import ziyang.themed as ZT
+    from syncmsg import SyncMsg
+
+    d = dt.date(2026, 12, 1)
+    fixed_now = dt.datetime(2026, 12, 1, 16, 0)
+
+    # ① 真实 legion.review：成员 CSV 拉取失败记 skip → 结构化 ok=False
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as es:
+        es.enter_context(mock.patch.object(ZC, "DATA_DIR", td))
+        # 每次返回新 dict：review 会就地 update state，共享同一对象会让
+        # 第二次调用误判「本月已评」而跳过
+        es.enter_context(mock.patch.object(ZG, "load_state", side_effect=lambda: {
+            "members": {"在任甲": {"code": "10000002"}},
+            "challengers": {"测试盟友甲": {"code": "10000001", "relay_n": 5}},
+            "last_review": None}))
+        es.enter_context(mock.patch.object(
+            ZG, "_zy_ignitions",
+            return_value=pd.DataFrame(columns=["交易日期", "股票代码", "d1"])))
+        es.enter_context(mock.patch.object(ZG, "_save_state", return_value=None))
+        es.enter_context(mock.patch.object(ZG, "_ensure_member_csv",
+                                           return_value=False))
+        r = ZG.review(today=d)
+        assert isinstance(r, SyncMsg) and r.ok is False, r
+        assert "CSV 拉取失败" in (r.error or ""), r.error
+        tick = ZG.daily_tick()
+        assert isinstance(tick, SyncMsg) and tick.ok is False, tick
+        assert "CSV 拉取失败" in (tick.error or ""), tick.error
+
+    # ② daily_sync：THS 返回 None / 军团明细部分失败 / 军团进化降级（均不抛）
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as es:
+        for mod, name, val in (
+            (ZD, "last_trade_date", d), (ZD, "now_cn", fixed_now),
+            (ZD, "update_seat_trades", []), (ZD, "fetch_snapshot_any", {}),
+            (ZD, "load_bars_cache", {}), (ZD, "float_shares_map", {}),
+            (ZD, "industry_map", {}), (ZP, "build_profile", {"eve": {}}),
+            (ZS, "predict", {"trade_date": d, "predictions": [], "all": []}),
+            (ZL, "register", "登记0只"), (ZL, "verify", "核验0行"),
+            (ZD, "snapshot_ths_pool", None),
+            (ZF, "ensure_partner_trades", ["测试盟友甲 刷新失败（RuntimeError）"]),
+            (ZG, "daily_tick",
+             SyncMsg("军团tick：军团重排", ok=False,
+                     error="测试盟友甲：CSV 拉取失败，留池待下月")),
+        ):
+            es.enter_context(mock.patch.object(mod, name, return_value=val))
+        es.enter_context(mock.patch.object(ZD, "save_bars_cache",
+                                           return_value=None))
+        es.enter_context(mock.patch.object(ZT, "build_features",
+                                           return_value=None))
+        es.enter_context(mock.patch.object(ZC, "DATA_DIR", td))
+        m = ziyang.daily_sync(d)
+        assert isinstance(m, SyncMsg) and m.ok is False, m
+        for mark in ("THS 快照", "军团明细刷新降级", "军团进化降级"):
+            assert mark in (m.error or ""), (mark, m.error)
+
+    # ③ pipeline：显式 calendar=[] 必须原样下传（此前被当「没给」丢掉）
+    import auction
+    with tempfile.TemporaryDirectory() as td:
+        keep = PL._BYPASS_MODULES
+        PL._BYPASS_MODULES = (("竞价采集", "auction", True),)
+        try:
+            with mock.patch.object(auction, "daily_sync",
+                                   return_value=SyncMsg("竞价 ok", ok=True)) as m:
+                PL.sync_bypass_modules(d, calendar=[], out_dir=td)
+            assert m.call_args.kwargs.get("calendar") == [], m.call_args
+        finally:
+            PL._BYPASS_MODULES = keep
+    print("PASS ziyang internal degradation and empty calendar")
+
+
+def test_legion_prefetch_failure_enters_degraded_list():
+    """预取失败必须进结构化降级清单（第四轮 P2-1）。
+
+    此前 review() 预取 Top-10 挑战者明细时调用 _ensure_member_csv() 却**完全
+    忽略返回值**：成员已满（_admit() 根本不会被调用）时失败不进 decisions →
+    fails 为空 → review()/daily_tick() 返回 ok=True；缺失明细还让挑战者证据分
+    归零、悄悄改变换血判断。现在预取失败与 _admit() 失败共用同一去重台账
+    （按（席位, 原因类型）只记一条）。
+    """
+    from unittest import mock
+
+    import ziyang.legion as ZG
+    from syncmsg import SyncMsg
+
+    d = dt.date.today()
+    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
+
+    def _seed(members):
+        """真实落盘 legion.json（走真实 save/load 路径，不 mock 状态读写）。"""
+        os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
+        st = {"members": members,
+              "challengers": {"测试盟友甲": {"code": "10000099", "relay_n": 9}},
+              "last_review": "", "reviews": []}
+        with open(ZG.legion_json(), "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+        return st
+
+    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
+         mock.patch.object(ZG, "_ensure_member_csv", return_value=False) as mcsv, \
+         mock.patch.object(ZG, "probe_yyb_code", return_value=None):
+        # 场景 A：成员已满（5/5）→ 空位补齐与置换都不触发，_admit() 不会被调用
+        _seed({f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 6)})
+        r = ZG.review(today=d)
+        assert isinstance(r, SyncMsg) and r.ok is False, f"预取失败仍记成功: {r}"
+        assert "CSV 拉取失败" in (r.error or ""), r.error
+        assert "测试盟友甲" in (r.error or ""), r.error
+        assert (r.error or "").count("测试盟友甲") == 1, r.error
+        assert "成员 5/5" in str(r), str(r)      # 摘要仍是满员，但不得因此记成功
+        assert mcsv.called, "预取应尝试拉挑战者明细 CSV"
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st = json.load(f)
+        deg = st.get("degraded") or []
+        assert len(deg) == 1, deg
+        assert deg[0]["seat"] == "测试盟友甲" and deg[0]["kind"] == "csv", deg
+        acts = [x.get("action") for x in (st.get("reviews") or [])]
+        assert "promote" not in acts and "swap" not in acts, acts  # 已满 → 无需 admit
+
+        # 场景 B：成员未满 → 预取与 _admit() 都失败，同一席位同一原因只记一条
+        _seed({f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 5)})
+        r2 = ZG.review(today=d, force=True)
+        assert r2.ok is False, r2
+        assert (r2.error or "").count("测试盟友甲") == 1, \
+            f"预取失败与 admit 失败须去重: {r2.error}"
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st2 = json.load(f)
+        assert len(st2.get("degraded") or []) == 1, st2.get("degraded")
+    print("PASS legion prefetch failure enters degraded list")
+
+
+def test_legion_rerun_keeps_unresolved_degradation():
+    """连续两次评审：未解决的降级不得在重跑时被改记成成功（第四轮 P2-2）。
+
+    此前首次评审探码/CSV 失败后仍无条件写入 last_review=month 并返回 ok=False；
+    同日或同月再次 daily_sync 时 review() 直接早退返回 ok=True，紫阳 degraded
+    不再包含军团问题，sync_status.json 被覆盖成成功（降级就此消失）。现在降级
+    原因持久化进 legion.json，重跑的早退分支继续返回 ok=False。
+    """
+    import tempfile
+    import types
+    from unittest import mock
+
+    import pipeline as PL
+    import ziyang.legion as ZG
+    from syncmsg import SyncMsg
+
+    d = dt.date.today()
+    month = d.strftime("%Y-%m")
+    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
+    os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
+    with open(ZG.legion_json(), "w", encoding="utf-8") as f:
+        json.dump({"members": {f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 5)},
+                   "challengers": {"测试盟友甲": {"code": "10000099", "relay_n": 9}},
+                   "last_review": "", "reviews": []}, f, ensure_ascii=False)
+
+    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
+         mock.patch.object(ZG, "_ensure_member_csv", return_value=False):
+        # ① 首次评审失败：真实 save/load（不 mock load_state/_save_state）
+        r1 = ZG.review(today=d)
+        assert isinstance(r1, SyncMsg) and r1.ok is False, r1
+        assert "CSV 拉取失败" in (r1.error or ""), r1.error
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st = json.load(f)
+        assert st.get("last_review") == month, st.get("last_review")
+        deg = st.get("degraded") or []
+        assert deg and deg[0]["seat"] == "测试盟友甲", deg
+
+        # ② 同月重跑：不得被改记成成功
+        r2 = ZG.review(today=d)
+        assert isinstance(r2, SyncMsg) and r2.ok is False, f"重跑被改记成成功: {r2}"
+        assert "CSV 拉取失败" in (r2.error or ""), r2.error
+        assert "已完成（跳过）" not in str(r2), str(r2)
+
+        # ③ sync_status.json 不得被覆盖成成功（真实 pipeline 落盘路径）
+        fake = types.ModuleType("__fake_legion_sync__")
+        fake.daily_sync = lambda td, **kw: ZG.daily_tick()
+        sys.modules[fake.__name__] = fake
+        keep = PL._BYPASS_MODULES
+        PL._BYPASS_MODULES = (("军团", fake.__name__, False),)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                for _ in range(2):
+                    PL.sync_bypass_modules(d, out_dir=td)
+                    with open(os.path.join(td, "sync_status.json"), encoding="utf-8") as f:
+                        sst = json.load(f)
+                    assert sst["modules"][fake.__name__]["ok"] is False, sst
+                    assert sst["modules"][fake.__name__].get("error"), sst
+        finally:
+            PL._BYPASS_MODULES = keep
+            sys.modules.pop(fake.__name__, None)
+    print("PASS legion rerun keeps unresolved degradation")
+
+
+def test_legion_full_rerun_keeps_unverified_old_degradation():
+    """完整重跑不得清空「本轮未复验」的旧降级（第五轮 P1-1）。
+
+    维护者实测：某挑战者首轮因不在 Top-10、只在空位补齐池中被 _admit() 调用
+    而失败（降级进台账），随后空位被其他挑战者补齐；下次 force=True 或跨月
+    完整评审时该席位仍不在 Top-10 且成员已满 → 本轮既不预取也不 _admit()，
+    旧降级却因「每轮从空 dict 无条件覆盖台账」被清空 → 返回 ok=True（洗状态）。
+
+    现在台账按（席位, 原因类型）**继承**：只有本轮实际复验成功/恢复的条目才
+    清除；本轮没碰到的旧降级必须原样保留，评审继续返回 ok=False。
+    """
+    from unittest import mock
+
+    import ziyang.legion as ZG
+    from syncmsg import SyncMsg
+
+    d = dt.date.today()
+    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
+    A_CODE = "10000099"
+
+    def _challengers():
+        """12 个挑战者：盟友00 的 relay_n 最低（不在 Top-10 预取范围），
+        名字序也最前（空位补齐时第一个被 _admit()）。"""
+        out = {}
+        for i in range(12):
+            code = A_CODE if i == 0 else f"100001{i:02d}"
+            out[f"盟友{i:02d}"] = {"code": code, "relay_n": i}
+        return out
+
+    def _seed():
+        os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
+        st = {"members": {f"在任{i}": {"code": f"1000000{i}"}
+                           for i in range(1, 5)},
+              "challengers": _challengers(), "last_review": "", "reviews": []}
+        with open(ZG.legion_json(), "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+
+    def _csv_ok(code):
+        return code != A_CODE            # 盟友00 的明细始终拉不到
+
+    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
+         mock.patch.object(ZG, "_ensure_member_csv", side_effect=_csv_ok), \
+         mock.patch.object(ZG, "probe_yyb_code", return_value=None):
+        # ① 首轮：成员 4/5 → 空位补齐 → 盟友00 第一个被 _admit() 且明细失败
+        _seed()
+        r1 = ZG.review(today=d)
+        assert isinstance(r1, SyncMsg) and r1.ok is False, r1
+        assert "盟友00" in (r1.error or ""), r1.error
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st = json.load(f)
+        deg = st.get("degraded") or []
+        assert [x["seat"] for x in deg] == ["盟友00"], deg
+        assert deg[0]["kind"] == "csv", deg
+        assert len(st["members"]) == 5, st["members"]      # 空位被其他挑战者补齐
+        assert "盟友00" not in st["members"], st["members"]
+
+        # ② 同月强制重跑（完整重跑）：盟友00 仍不在 Top-10、成员已满 → 本轮既不
+        #    预取也不入册 → 未复验的旧降级必须保留，且仍不得记成功
+        r2 = ZG.review(today=d, force=True)
+        assert isinstance(r2, SyncMsg) and r2.ok is False, \
+            f"未复验的旧降级被洗成成功: {r2}"
+        assert "盟友00" in (r2.error or ""), r2.error
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st2 = json.load(f)
+        deg2 = st2.get("degraded") or []
+        assert [x["seat"] for x in deg2] == ["盟友00"], deg2
+    print("PASS legion full rerun keeps unverified old degradation")
+
+
+def test_legion_v5_state_migration_first_early_return():
+    """v5 旧状态升级到 v6 后，首次同月早退不得洗成功（第五轮 P1-2）。
+
+    v5 失败评审只写 last_review=month 与带 degraded:true 的 reviews 留痕，
+    **没有顶层 degraded 台账**；v6 加载旧文件后原样返回，同月非强制早退只读
+    不存在的顶层字段 → 直接 ok=True：部署新 head 后首次及后续同月正常运行
+    都会丢失旧降级信号。
+
+    现在 v6 从旧 reviews 留痕迁移还原未解决降级（补顶层台账），首次早退与
+    daily_tick() 都返回 ok=False。
+    """
+    from unittest import mock
+
+    import ziyang.legion as ZG
+    from syncmsg import SyncMsg
+
+    d = dt.date.today()
+    month = d.strftime("%Y-%m")
+    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
+    os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
+    # v5 形状的状态文件：有 last_review + reviews 留痕，**没有**顶层 degraded
+    v5_state = {
+        "members": {f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 6)},
+        "challengers": {"测试盟友甲": {"code": "10000099", "relay_n": 9}},
+        "last_review": month,
+        "reviews": [{"date": d.isoformat(), "action": "skip",
+                     "seat": "测试盟友甲", "reason": "CSV 拉取失败，留池待下月",
+                     "degraded": True}],
+    }
+    with open(ZG.legion_json(), "w", encoding="utf-8") as f:
+        json.dump(v5_state, f, ensure_ascii=False)
+
+    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
+         mock.patch.object(ZG, "_ensure_member_csv", return_value=True), \
+         mock.patch.object(ZG, "probe_yyb_code", return_value=None):
+        # ① 首次同月早退：不得洗成功
+        r = ZG.review(today=d)
+        assert isinstance(r, SyncMsg) and r.ok is False, \
+            f"旧状态首次早退被洗成成功: {r}"
+        assert "测试盟友甲" in (r.error or ""), r.error
+        # ② daily_tick()（生产主路径）同样不得记成功
+        r2 = ZG.daily_tick()
+        assert isinstance(r2, SyncMsg) and r2.ok is False, \
+            f"旧状态 daily_tick 被洗成成功: {r2}"
+        assert "测试盟友甲" in (r2.error or ""), r2.error
+
+    # ③ 迁移落盘：顶层台账补齐（后续运行直接读台账，不必再靠留痕还原）
+    with open(ZG.legion_json(), encoding="utf-8") as f:
+        st = json.load(f)
+    deg = st.get("degraded") or []
+    assert [x["seat"] for x in deg] == ["测试盟友甲"], deg
+    print("PASS legion v5 state migration first early return")
+
+
+def test_legion_probe_recovery_clears_probe_degradation():
+    """探码恢复时先清除该席位的 probe 降级（第五轮非阻塞项）。
+
+    预取探码失败后，若同轮 _admit() 探码成功但明细 CSV 仍失败，错误摘要不应
+    同时出现 probe 与 csv 两条原因（仍须保持 ok=False）。
+    """
+    from unittest import mock
+
+    import ziyang.legion as ZG
+    from syncmsg import SyncMsg
+
+    d = dt.date.today()
+    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
+    os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
+    st = {"members": {f"在任{i}": {"code": f"1000000{i}"}
+                       for i in range(1, 5)},
+          "challengers": {"盟友A": {"code": None, "relay_n": 9},
+                          "盟友B": {"code": "10000102", "relay_n": 8}},
+          "last_review": "", "reviews": []}
+    with open(ZG.legion_json(), "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
+
+    def _csv_ok(code):
+        return code != "10000099"         # 盟友A 探码后拿到的码，明细仍拉不到
+
+    # 探码：第一次（Top-10 预取）失败，第二次（_admit 入册前置）成功
+    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
+         mock.patch.object(ZG, "probe_yyb_code",
+                           side_effect=[None, "10000099"]), \
+         mock.patch.object(ZG, "_ensure_member_csv", side_effect=_csv_ok):
+        r = ZG.review(today=d)
+        assert isinstance(r, SyncMsg) and r.ok is False, r
+        err = r.error or ""
+        assert "盟友A" in err, err
+        assert "CSV 拉取失败" in err, err
+        assert "探码失败" not in err, f"探码已恢复，不应仍留在摘要里: {err}"
+        assert err.count("盟友A") == 1, err
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st2 = json.load(f)
+        deg = st2.get("degraded") or []
+        assert len(deg) == 1, deg
+        assert deg[0]["seat"] == "盟友A" and deg[0]["kind"] == "csv", deg
+    print("PASS legion probe recovery clears probe degradation")
+
+
+def test_history_pool_backfill_commits_result():
+    """历史池补录（spot=None + 历史池接口可用）必须照常提交结果（第四轮非阻塞项）。
+
+    维护者指出该分支缺专门回归测试：_run_day 里 spot is None 且 trade_date <
+    latest 时走 fetch_history_pool_candidates 补录，成功后仍须 save_result
+    （partial 不提交的口径只针对 attrs['partial'] 的缺行快照，与此无关）。
+    """
+    import tempfile
+    from unittest import mock
+
+    import cache_store as CS
+    import pipeline as PL
+
+    d = dt.date(2026, 12, 1)
+    latest = d + dt.timedelta(days=1)
+    cands = [{"code": "600001", "name": "甲一"}]
+    with tempfile.TemporaryDirectory() as td, \
+         mock.patch.object(PL, "acquire_spot", return_value=None), \
+         mock.patch.object(data_source, "fetch_history_pool_candidates",
+                           return_value=(cands, {"600001": {"zt_status": "封板"}})), \
+         mock.patch.object(PL, "analyze_all",
+                           return_value=([{"code": "600001", "marker": "hist"}], [])), \
+         mock.patch.object(PL, "doctor_check", return_value=[]), \
+         mock.patch.object(cache_store, "save_result",
+                           wraps=cache_store.save_result) as spy:
+        res, skipped, got_cands, ctx = PL.run_day(d, latest, td, workers=1,
+                                                   refresh=True, calendar=[])
+        assert spy.called, "历史池补录成功后必须提交结果主文件"
+        assert res and res[0]["marker"] == "hist", res
+        assert got_cands == cands, got_cands
+        CS._MEMO.clear()
+        got = CS.load(td, d)
+        assert got.get("results") and got["results"][0]["marker"] == "hist", got
+    print("PASS history pool backfill commits result")
+
+
+def test_run_daily_batch_aggregates_exit_code():
+    """run_daily.bat 必须汇总三步退出码（复审#7/#6 真实批处理入口）。
+
+    此前顺序执行 main/calibrate/research 无 errorlevel 检查，只要最后一步成功
+    整个计划任务就以 0 结束 —— main.py 报告写失败的非零退出被掩盖。现在任一
+    步非零即 exit /b 非零；判据是「不等于 0」而非 if errorlevel 1（后者语义
+    >=1，sys.exit(-1) 等负非零码会漏掉）。同时验证失败后**三步仍都执行**。
+    用真实 batch 文本、仅把三步 python 调用换成退出码桩，穿过 cmd.exe 验证。
+    """
+    import subprocess
+    import tempfile
+    if os.name != "nt":
+        print("SKIP run_daily batch exit code (非 Windows)")
+        return
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "run_daily.bat"), encoding="utf-8") as f:
+        real = f.read()
+    steps = {
+        "main": '"%PY%" main.py >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
+        "cal": '"%PY%" calibrate.py >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
+        "res": '"%PY%" research_scan.py --update >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
+    }
+    for c1, c2, c3, want in ((1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1),
+                             (0, 0, 0, 0), (1, 1, 1, 1),
+                             (-1, 0, 0, 1), (0, -1, 0, 1), (0, 0, -1, 1),
+                             (-1, -1, -1, 1)):
+        txt = real
+        for key, code in (("main", c1), ("cal", c2), ("res", c3)):
+            assert steps[key] in txt, f"batch 步骤行变了，测试需同步: {key}"
+            txt = txt.replace(
+                steps[key],
+                f'cmd /c "echo STEP_{key.upper()} & exit {code}"'
+                ' >> "%WSD_OUT_DIR%\\auto.log" 2>&1')
+        with tempfile.TemporaryDirectory() as td:
+            bat = os.path.join(td, "run_daily_stub.bat")
+            with open(bat, "w", encoding="utf-8") as f:
+                f.write(txt)
+            out = os.path.join(td, "out")
+            env = dict(os.environ, WSD_OUT_DIR=out)
+            r = subprocess.run(["cmd", "/c", bat], check=False, env=env,
+                               capture_output=True)
+            assert r.returncode == want, (c1, c2, c3, r.returncode,
+                                          r.stdout, r.stderr)
+            with open(os.path.join(out, "auto.log"), encoding="utf-8",
+                      errors="replace") as f:
+                log = f.read()
+            for key in steps:
+                assert f"STEP_{key.upper()}" in log, \
+                    f"失败后仍须执行全部三步，缺 {key}: {(c1, c2, c3)}\n{log}"
+    print("PASS run_daily batch aggregates exit code")
+
+
+def test_prune_spares_fresh_tmp():
+    """prune 只回收陈旧 tmp（复审#6）：新鲜 tmp 可能属于并发写者。
+
+    main/work 的 prune 都在 run_day 锁外：原子写进行中（tmp 已建、尚未
+    os.replace）时另一进程跑 prune，旧实现见 tmp 就删 → 对方 replace 失败。
+    龄期门槛与运行锁同款（fstore.LOCK_STALE_SECONDS）：只删明显陈旧的。
+    """
+    import tempfile
+    import time as _time
+
+    import cache_store as CS
+    import fstore
+
+    with tempfile.TemporaryDirectory() as td:
+        cdir = os.path.join(td, "cache")
+        os.makedirs(cdir)
+        fresh = "20261201.9999.deadbeef.tmp.pkl"
+        stale = "20261201.9999.cafef00d.tmp.pkl"
+        for name in (fresh, stale):
+            with open(os.path.join(cdir, name), "wb") as f:
+                f.write(b"x")
+        old = _time.time() - fstore.LOCK_STALE_SECONDS - 60
+        os.utime(os.path.join(cdir, stale), (old, old))
+        cal = [dt.date(2026, 12, 1)]
+        CS.prune(td, cal, cal[-1], keep=3)
+        files = os.listdir(cdir)
+        assert fresh in files, files
+        assert stale not in files, files
+    print("PASS prune spares fresh tmp")
+
+
+def test_report_write_failure_propagates():
+    """报告写入失败不得吞掉（复审#7）：OSError 必须冒泡、成功话术不得出现。
+
+    此前 write_report 把 TXT/CSV 落盘包在 try/except 里只打一行警告，main
+    照常打印「报告已生成」并以 0 退出 → 定时任务（run_daily.bat）按退出码
+    判成功，交付物实际缺失。现在落盘失败直接抛，入口非零退出；成功路径的
+    话术保持不变（没改坏正常流程）。
+    """
+    import contextlib
+    import io
+    import tempfile
+    from unittest import mock
+
+    import main as M
+    import outdir
+    import pipeline as PL
+
+    d = dt.date(2026, 12, 1)
+    prev_out = outdir.current()
+    with tempfile.TemporaryDirectory() as td:
+        # ① write_report：TXT 写失败必须抛（不再返回路径假装成功）
+        with mock.patch.object(rpt.fstore, "write_text",
+                               side_effect=OSError("磁盘满（注入）")):
+            try:
+                rpt.write_report([], [], [], d, td, signal_only=True, ctx={})
+                raise AssertionError("TXT 写失败应抛 OSError")
+            except OSError:
+                pass
+        # ② main 全链：写报告失败 → 异常冒泡（非零退出），不打印「报告已生成」
+        argv = ["main.py", "--date", "20261201", "--out", td]
+        buf = io.StringIO()
+        try:
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(M, "trade_calendar", return_value=[d]), \
+                 mock.patch.object(M, "resolve_trade_date",
+                                   side_effect=lambda x, calendar=None: d), \
+                 mock.patch.object(M, "collect_data",
+                                   return_value=([], [], [], {})), \
+                 mock.patch.object(PL, "sync_bypass_modules",
+                                   side_effect=lambda *a, **k: None), \
+                 mock.patch.object(PL, "load_spot",
+                                   side_effect=lambda *a, **k: None), \
+                 mock.patch.object(PL, "run_calibrate_quiet",
+                                   side_effect=lambda *a, **k: None), \
+                 mock.patch.object(cache_store, "prune",
+                                   side_effect=lambda *a, **k: None), \
+                 mock.patch.object(rpt.fstore, "write_text",
+                                   side_effect=OSError("磁盘满（注入）")), \
+                 contextlib.redirect_stdout(buf):
+                try:
+                    M.main()
+                    raise AssertionError("写报告失败 main() 应抛 OSError")
+                except OSError:
+                    pass
+            assert "报告已生成" not in buf.getvalue(), buf.getvalue()
+            # ③ 成功路径话术不变（反证：没把正常流程改坏）
+            buf2 = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(M, "trade_calendar", return_value=[d]), \
+                 mock.patch.object(M, "resolve_trade_date",
+                                   side_effect=lambda x, calendar=None: d), \
+                 mock.patch.object(M, "collect_data",
+                                   return_value=([], [], [], {})), \
+                 mock.patch.object(M, "write_report",
+                                   return_value=("x.txt", "x.csv", "")), \
+                 mock.patch.object(PL, "sync_bypass_modules",
+                                   side_effect=lambda *a, **k: None), \
+                 mock.patch.object(PL, "load_spot",
+                                   side_effect=lambda *a, **k: None), \
+                 mock.patch.object(PL, "run_calibrate_quiet",
+                                   side_effect=lambda *a, **k: None), \
+                 mock.patch.object(cache_store, "prune",
+                                   side_effect=lambda *a, **k: None), \
+                 contextlib.redirect_stdout(buf2):
+                M.main()
+            assert "报告已生成" in buf2.getvalue(), buf2.getvalue()
+        finally:
+            outdir.configure(prev_out)       # 还原入口前的输出树（两种入口都隔离）
+    print("PASS report write failure propagates")
+
+
+def test_research_scan_env_outdir():
+    """research_scan 必须遵循 WSD_OUT_DIR 并整树下发（复审#10）。
+
+    此前 --out default="out" 且只 set_out_dir(自身)：计划任务链里 main/
+    calibrate 写自定义树、本脚本仍读写默认 out——要么报「无本地快照缓存」，
+    要么把研究数据写进另一棵树（run_daily.bat 日志同步改为 WSD_OUT_DIR 树）。
+    子进程验证两种入口：① import 入口 --update：env 生效且整树下发；
+    ② 脚本入口 --stats-only：本模块是 __main__ 时 configure 经 importlib
+    下发的是 import 副本，运行中这份必须重算路径（读自定义树的 events.csv）。
+    """
+    import subprocess
+    import tempfile
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with tempfile.TemporaryDirectory() as td:
+        script = (
+            "import os, sys, datetime as dt\n"
+            "import pandas as pd\n"
+            "import research_scan as R\n"
+            "import datasources.pools as P, vane.config as V\n"
+            f"td = {td!r}\n"
+            "seen = {}\n"
+            "def fake_universe():\n"
+            "    seen['out'] = R._OUT_DIR\n"
+            "    return [('600001', '测试')]\n"
+            "R.universe = fake_universe\n"
+            "R.window_start = lambda months, refreeze=False: dt.date(2026, 11, 1)\n"
+            "R.update_cache = lambda codes, start: {}\n"
+            "R.scan_all = lambda klines, name_of, start: pd.DataFrame()\n"
+            "R.stats = lambda df: None\n"
+            "sys.argv = ['research_scan.py', '--update']\n"
+            "R.main()\n"
+            "assert seen['out'] == td, seen\n"
+            "for p in (R.KLINES, R.EVENTS, R.WINDOW_META,\n"
+            "          P.POOL_ARCHIVE, V.DATA_DIR):\n"
+            "    assert os.path.abspath(p).startswith(os.path.abspath(td)), p\n"
+            "print('OK')\n"
+        )
+        env = dict(os.environ, WSD_OUT_DIR=td, WSD_OFFLINE="1",
+                   PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        r = subprocess.run([sys.executable, "-c", script], check=False,
+                           cwd=root, env=env,
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=180)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        assert "OK" in r.stdout, r.stdout
+        # ② 脚本入口 --stats-only：1 行夹具 events.csv 放自定义树，统计必须读到它
+        os.makedirs(os.path.join(td, "research"), exist_ok=True)
+        with open(os.path.join(td, "research", "events.csv"), "w",
+                  encoding="utf-8") as f:
+            f.write("code,date,one_word_next,gap_best,shrink,low_price,"
+                    "first_word,ret_cc,ret_oc\n")
+            f.write("600001,2026-11-20,False,False,False,True,False,0.02,0.01\n")
+        r2 = subprocess.run([sys.executable, "research_scan.py", "--stats-only"],
+                            check=False, cwd=root, env=env,
+                            capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=180)
+        assert r2.returncode == 0, (r2.stdout, r2.stderr)
+        assert "（n=1 /" in r2.stdout, (r2.stdout, r2.stderr)
+    print("PASS research_scan env out_dir")
+
+
+def test_ziyang_xgb_train_error_propagates():
+    """非依赖缺失的训练异常不得静默回落 logistic（复审#11）。
+
+    此前 _fit_model 捕 Exception 一律回落：数据坏/环境故障也被记成
+    logistic 口径的「正常训练」，台账归因失真。只有 ImportError（xgboost
+    装不上）才允许回落，其余上抛。
+    """
+    from ziyang import scorer as ZS
+
+    X = np.random.default_rng(7).normal(size=(40, len(ZS.LOGIT_FEATS)))
+    y = (np.arange(40) % 4 == 0).astype(float)
+    meta = {"trained_at": "2026-12-02 00:00:00"}
+    keep = ZS._fit_xgb
+
+    def _boom(_X, _y):
+        raise ValueError("训练数据坏（注入）")
+
+    ZS._fit_xgb = _boom
+    try:
+        try:
+            ZS._fit_model(X, y, meta)
+            raise AssertionError("非 ImportError 训练异常应上抛，不得回落 logistic")
+        except ValueError:
+            pass
+    finally:
+        ZS._fit_xgb = keep
+    assert not meta.get("ok"), meta
+    print("PASS ziyang xgb train error propagates")
+
+
+def test_ziyang_ledger_backend_stratified():
+    """台账按 (version, backend) 分层归因（复审#11）。
+
+    xgb 依赖缺失回落 logistic 时 MODEL_VERSION 不变，只按 version 分层会把
+    回落期准确率混进 xgb 口径。登记行须落 model_backend，accuracy_summary
+    的 by_version 键细分到 version|backend；无 backend 的存量行保持原键。
+    """
+    import json
+    import tempfile
+
+    import ziyang.config as ZC
+    import ziyang.ledger as ZL
+
+    with tempfile.TemporaryDirectory() as td:
+        keep = (ZC.DATA_DIR, ZC.LEDGER_CSV)
+        ZC.DATA_DIR = td
+        ZC.LEDGER_CSV = os.path.join(td, "ledger.csv")
+        try:
+            mdir = os.path.join(td, "model")
+            os.makedirs(mdir)
+            mp = os.path.join(mdir, "model.json")
+            base = {"ok": True, "version": "v-test", "cutoff": "2026-12-01"}
+            p1 = {"code": "600001", "name": "甲", "score": 1.0, "rank": 1}
+            p2 = {"code": "600002", "name": "乙", "score": 0.5, "rank": 1}
+            with open(mp, "w", encoding="utf-8") as f:
+                json.dump(dict(base, kind="xgb", backend="xgb-cpu"), f)
+            ZL.register(dt.date(2026, 11, 20), [p1])
+            with open(mp, "w", encoding="utf-8") as f:
+                json.dump(dict(base, kind="logistic", backend="cpu-sklearn",
+                               coef=[0.1], intercept=0.0), f)
+            ZL.register(dt.date(2026, 11, 21), [p2])
+            rows = ZL._load()
+            assert {r["model_backend"] for r in rows} == {"xgb-cpu", "cpu-sklearn"}, rows
+            for r in rows:                  # 模拟核验回填（accuracy 只计 verified 行）
+                r["status"], r["outcome"], r["seat_bought"] = "verified", "miss", "N"
+            ZL._save(rows)
+            bv = ZL.accuracy_summary()["by_version"]
+            assert "v-test|xgb-cpu" in bv and "v-test|cpu-sklearn" in bv, bv
+            assert bv["v-test|xgb-cpu"]["n_rows"] == 1, bv
+            assert bv["v-test|cpu-sklearn"]["n_rows"] == 1, bv
+            # 存量行（无 backend 列）保持原 version 键，不猜后端
+            import csv as _csv
+            with open(ZC.LEDGER_CSV, encoding="utf-8-sig", newline="") as f:
+                raw = list(_csv.DictReader(f))
+            for r in raw:
+                r.pop("model_backend", None)
+            with open(ZC.LEDGER_CSV, "w", encoding="utf-8-sig", newline="") as f:
+                w = _csv.DictWriter(f, fieldnames=list(raw[0].keys()))
+                w.writeheader()
+                w.writerows(raw)
+            bv2 = ZL.accuracy_summary()["by_version"]
+            assert "v-test" in bv2 and bv2["v-test"]["n_rows"] == 2, bv2
+        finally:
+            ZC.DATA_DIR, ZC.LEDGER_CSV = keep
+    print("PASS ziyang ledger backend stratified")
+
+
+def test_ziyang_ensure_model_refuses_unusable_xgb_fallback():
+    """工件不可用的旧 xgb meta 不得回退返回（复审#12，合并前必修）。
+
+    xgb 依赖缺失 → _booster_loadable=False → 坏件隔离（.corrupt）→ 重训
+    也失败时，此前回退护栏仍返回旧 kind=xgb meta，score_rows 在打分阶段
+    才崩（booster 缺失/ImportError）。现在护栏只接受工件可用的旧模型；
+    logistic 旧模型与可加载的 xgb 工件回退不受影响（对照）。
+    """
+    import json
+    import tempfile
+    import types
+
+    from ziyang import scorer as ZS
+
+    month_start = dt.date.today().replace(day=1)
+    old_cutoff = (month_start - dt.timedelta(days=1)).isoformat()
+    old_meta = {"ok": True, "kind": "xgb", "version": ZS.MODEL_VERSION,
+                "features": ZS.LOGIT_FEATS, "cutoff": month_start.isoformat(),
+                "coef": [], "intercept": 0.0, "backend": "xgb-cpu"}
+    had_xgb = "xgboost" in sys.modules
+    saved_xgb = sys.modules.get("xgboost")
+    with tempfile.TemporaryDirectory() as td:
+        keep = (ZS.MODEL_DIR, ZS.MODEL_JSON, ZS.MODEL_XGB_JSON,
+                ZS.MODEL_PREV_JSON, ZS.ISO_JSON, ZS.train)
+        ZS.MODEL_DIR = td
+        ZS.MODEL_JSON = os.path.join(td, "model.json")
+        ZS.MODEL_XGB_JSON = os.path.join(td, "model_xgb.json")
+        ZS.MODEL_PREV_JSON = os.path.join(td, "model_prev.json")
+        ZS.ISO_JSON = os.path.join(td, "iso.json")
+        sys.modules["xgboost"] = None     # import xgboost → ImportError（依赖缺失）
+        ZS.train = lambda *a, **k: {"ok": False, "n_pos": 0}
+        try:
+            with open(ZS.MODEL_JSON, "w", encoding="utf-8") as f:
+                json.dump(old_meta, f)
+            with open(ZS.MODEL_XGB_JSON, "w", encoding="utf-8") as f:
+                f.write("{}")
+            try:
+                m = ZS.ensure_model({}, {}, {})
+                raise AssertionError(
+                    f"工件不可用的旧 xgb meta 不得回退返回（kind={m.get('kind')}）")
+            except RuntimeError:
+                pass
+            assert os.path.exists(ZS.MODEL_XGB_JSON + ".corrupt"), "坏件应已隔离"
+            # 对照①：logistic 旧模型（系数在 meta 内，无外部工件）→ 回退仍可用
+            with open(ZS.MODEL_JSON, "w", encoding="utf-8") as f:
+                json.dump(dict(old_meta, kind="logistic", cutoff=old_cutoff,
+                               coef=[0.0] * len(ZS.LOGIT_FEATS),
+                               backend="cpu-sklearn"), f)
+            m = ZS.ensure_model({}, {}, {})
+            assert m.get("kind") == "logistic", m
+            # 对照②：xgb 工件可加载 → 回退允许
+            fake = types.ModuleType("xgboost")
+
+            class _B:
+                def load_model(self, path):
+                    pass
+
+            fake.Booster = _B
+            sys.modules["xgboost"] = fake
+            with open(ZS.MODEL_JSON, "w", encoding="utf-8") as f:
+                json.dump(dict(old_meta, cutoff=old_cutoff), f)
+            with open(ZS.MODEL_XGB_JSON, "w", encoding="utf-8") as f:
+                f.write("{}")
+            m = ZS.ensure_model({}, {}, {})
+            assert m.get("kind") == "xgb", m
+        finally:
+            (ZS.MODEL_DIR, ZS.MODEL_JSON, ZS.MODEL_XGB_JSON,
+             ZS.MODEL_PREV_JSON, ZS.ISO_JSON, ZS.train) = keep
+            if had_xgb:
+                sys.modules["xgboost"] = saved_xgb
+            else:
+                sys.modules.pop("xgboost", None)
+    print("PASS ziyang ensure_model refuses unusable xgb fallback")
+
+
+def test_ziyang_bars_cache_seat_independent():
+    """市场级日K缓存席位无关（复审#13）。
+
+    此前 _bind_paths 把 BARS_CACHE_PKL 绑在当前席位 DATA_DIR 下：
+    use_seat("kyxadj") 后全市场日K重拉，更新件也不被默认紫阳席位复用。
+    席位切换前后缓存路径必须不变；旧位置存量件由 load_bars_cache 一次性
+    接管（不接管则移动后首跑仍全量重拉）。
+    """
+    import pickle
+    import tempfile
+
+    import ziyang.config as ZC
+    import ziyang.seatdata as ZSD
+
+    with tempfile.TemporaryDirectory() as td:
+        keep_root, keep_key = ZC._OUT_ROOT, ZC._ACTIVE_KEY
+        ZC.set_out_dir(td)
+        try:
+            p0 = ZC.BARS_CACHE_PKL
+            assert os.path.abspath(p0).startswith(os.path.abspath(td)), p0
+            ZC.use_seat("kyxadj")
+            assert "kaiyuan" in ZC.DATA_DIR, ZC.DATA_DIR   # 席位确实切换了
+            assert ZC.BARS_CACHE_PKL == p0, (p0, ZC.BARS_CACHE_PKL)
+            ZC.use_seat("ziyang")
+            assert ZC.BARS_CACHE_PKL == p0, (p0, ZC.BARS_CACHE_PKL)
+            # 存量件接管：旧席位目录有缓存、共享根没有 → load 接管而非重拉
+            legacy = os.path.join(td, "research", "ziyang", "bars_cache.pkl")
+            os.makedirs(os.path.dirname(legacy), exist_ok=True)
+            with open(legacy, "wb") as f:
+                pickle.dump({"600001": "bars"}, f)
+            got = ZSD.load_bars_cache()
+            assert got == {"600001": "bars"}, got
+            assert os.path.exists(p0) and not os.path.exists(legacy)
+        finally:
+            ZC._OUT_ROOT = keep_root
+            ZC.use_seat(keep_key)
+    print("PASS ziyang bars cache seat independent")
+
+
+def test_ziyang_submodule_paths_rebind_on_outdir():
+    """ziyang 子模块导入期路径随 --out 下发重绑（复审#7）。
+
+    scorer.MODEL_DIR / seatdata._SNAPSHOT_CSV / poolmodel.POOL_MODEL_JSON 等在
+    各自 import 时按当时 C.DATA_DIR 算定。若子模块先于 outdir.configure 被导入，
+    此前 set_out_dir 只重绑 config 自身常量，子模块仍读写旧输出树（模型/快照/
+    日历/THS 池落进默认 out）。现在 config._bind_paths 经 sys.modules 调用各子
+    模块 _rebind_paths，穿过真实 outdir.configure 下发链后全部跟随新根；席位
+    切换（use_seat）走同一 _bind_paths，子模块路径亦跟随新席位。
+    """
+    import tempfile
+
+    import outdir as OD
+    import ziyang.config as ZC
+    import ziyang.poolmodel as ZPM
+    import ziyang.scorer as ZSC
+    import ziyang.seatdata as ZSD
+
+    prev_override, prev_eff = OD._override, OD.current()
+    prev_key = ZC._ACTIVE_KEY
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            OD.configure(td)
+            root = os.path.abspath(td)
+            assert os.path.abspath(ZC.DATA_DIR).startswith(root), ZC.DATA_DIR
+            # 子模块导入期常量必须一并跟随（复审#7 修复点）
+            for p in (ZSC.MODEL_DIR, ZSC.MODEL_JSON, ZSC.MODEL_PREV_JSON,
+                      ZSC.MODEL_XGB_JSON, ZSC.ISO_JSON,
+                      ZSD._SNAPSHOT_CSV, ZSD._TRADE_CAL_CSV, ZSD._THS_POOL_DIR,
+                      ZPM.POOL_MODEL_JSON, ZPM.SR_MODEL_JSON):
+                assert os.path.abspath(p).startswith(root), p
+            # 席位切换走同一 _bind_paths：切到 kyxadj 后子模块路径跟随新席位
+            ZC.use_seat("kyxadj")
+            assert "kaiyuan" in ZC.DATA_DIR, ZC.DATA_DIR
+            seat_root = os.path.abspath(ZC.DATA_DIR)
+            assert os.path.abspath(ZSC.MODEL_DIR).startswith(seat_root), ZSC.MODEL_DIR
+            assert os.path.abspath(ZSD._SNAPSHOT_CSV).startswith(seat_root), ZSD._SNAPSHOT_CSV
+            assert os.path.abspath(ZPM.POOL_MODEL_JSON).startswith(seat_root), ZPM.POOL_MODEL_JSON
+        finally:
+            ZC.use_seat(prev_key)
+            OD.configure(prev_eff)
+            OD._override = prev_override
+    print("PASS ziyang submodule paths rebind on outdir")
+
+
+def test_ziyang_memo_invalidated_on_rebind():
+    """路径重绑必须失效进程内记忆（复审#2 跨树/跨席位污染）。
+
+    _rebind_paths 此前只改路径常量：scorer._MEM_CACHE 仍存旧树的交易日历、
+    旧席位的事件与 squad_by_date，seatdata._IND_MAP_MEMO 仍存旧归档树的行业
+    映射。先在 A 树/A 席预热再切到 B，模型路径已换而特征仍来自 A → 排名错乱
+    且写进不可改写的台账。现在重绑即清空/作废两处记忆。
+    """
+    import tempfile
+
+    import outdir as OD
+    import ziyang.config as ZC
+    import ziyang.scorer as ZSC
+    import ziyang.seatdata as ZSD
+
+    prev_override, prev_eff = OD._override, OD.current()
+    prev_key = ZC._ACTIVE_KEY
+    with tempfile.TemporaryDirectory() as ta, \
+            tempfile.TemporaryDirectory() as tb:
+        try:
+            OD.configure(ta)
+            # 在 A 树预热三处记忆（直接塞标记值，避免依赖真实 CSV/网络）
+            ZSC._MEM_CACHE["cal"] = (["2026-11-10"], {"2026-11-10": 0})
+            ZSC._MEM_CACHE["zy"] = "A 席事件"
+            ZSC._MEM_CACHE["squad_by_date"] = {"2026-11-10": {"600001"}}
+            ZSD._IND_MAP_MEMO = {"600001": "A 树行业"}
+            assert ZSD.archive_industry_map() == {"600001": "A 树行业"}
+
+            # ① 换输出树：记忆必须失效（否则特征仍来自 A 树）
+            OD.configure(tb)
+            assert not ZSC._MEM_CACHE, ZSC._MEM_CACHE
+            assert ZSD._IND_MAP_MEMO is None, ZSD._IND_MAP_MEMO
+
+            # ② 换席位（同一棵树）：同样必须失效（否则特征仍来自旧席位）
+            ZSC._MEM_CACHE["zy"] = "A 席事件"
+            ZSC._MEM_CACHE["squad_by_date"] = {"2026-11-10": {"600001"}}
+            ZSD._IND_MAP_MEMO = {"600001": "A 席行业"}
+            ZC.use_seat("kyxadj")
+            assert not ZSC._MEM_CACHE, ZSC._MEM_CACHE
+            assert ZSD._IND_MAP_MEMO is None, ZSD._IND_MAP_MEMO
+
+            # ③ 失效后重取须落到新树/新席位（不是拿回旧记忆）
+            root_b = os.path.abspath(tb)
+            assert os.path.abspath(ZSC.MODEL_DIR).startswith(root_b)
+            assert "kaiyuan" in ZC.DATA_DIR, ZC.DATA_DIR
+            got = ZSD.archive_industry_map()
+            assert got == {}, f"新树无归档 → 空映射，不得返回旧树内容: {got}"
+        finally:
+            ZC.use_seat(prev_key)
+            OD.configure(prev_eff)
+            OD._override = prev_override
+            ZSC._MEM_CACHE.clear()
+            ZSD._IND_MAP_MEMO = None
+    print("PASS ziyang memo invalidated on rebind")
+
+
 if __name__ == "__main__":
-    # 风向标取数的离线隔离（全程有效）：本地换手库指到临时目录，断板日换手的补取
-    # 不打网络——个别测试会自己再打补丁，还原时落回这里的桩
+    # ── 运行目录隔离（全程有效，2026-12-02 复审 B-1）──────────────────────
+    # 脚本入口此前只重定向了 TURNOVER_DIR 与 POOL_ARCHIVE，**漏了台账与状态
+    # 文件**（vane 的 ledger.csv / last_scan.json / report_latest.txt、auction
+    # 的台账、ziyang 的画像/台账、日历副本…）→ 合成数据被写进真实运行目录
+    # （实测：台账里出现 "600001"/"甲一" 的假登记行，会在 T+1 被真实行情核验、
+    # 永久污染「累计晋级率」指标）。
+    # 现在与 pytest 入口（tests/conftest.py）**同源**：都走 outdir.configure
+    # 整树下发，两处隔离强度一致。
     import tempfile as _tf
-    import vane.config as _VC
     import vane.screen as _VS
-    _VC.TURNOVER_DIR = _tf.mkdtemp(prefix="zc_vane_turn_")
+    import outdir as _OD
+    _tmp_out = _tf.mkdtemp(prefix="zc_out_")
+    _OD.configure(_tmp_out)
+    # 风向标取数的离线隔离：断板日换手的补取不打网络——个别测试会自己再打
+    # 补丁，还原时落回这里的桩
     _VS.daily_turnover = lambda *a, **k: {}
-    # 池本地存档同理：测试里一切的 pool_raw 落档都进临时目录，不污染真实存档
-    import datasources.pools as _P
-    _P.POOL_ARCHIVE = _tf.mkdtemp(prefix="zc_pool_archive_")
     test_main_board()
     test_limit_prices()
     test_build_candidates()
@@ -3918,6 +7171,7 @@ if __name__ == "__main__":
     test_second_board()
     test_gap_score_single_source()
     test_em_spot_units()
+    test_spot_fallback_chain()
     test_watch_tier()
     test_open_pool()
     test_open_pool_tracking()
@@ -3942,12 +7196,16 @@ if __name__ == "__main__":
     test_no_lookahead_fields()
     test_module_contracts()
     test_limit_price_matches_exchange()
+    test_ziyang_limit_price_matches_trade_rules()
     test_calib_facade()
     test_forward_safe_write()
+    test_calib_nodata_row_kept()
     test_research_scan_window_and_lianban()
     test_ledger_backfill_settlement()
     test_watchlist_block()
     test_watchlist_unified_score()
+    test_ziyang_xgb_missing_falls_back_to_logistic()
+    test_vane_booster_cache_invalidated_on_replace()
     test_ziyang_progress()
     test_ziyang_bars_batch()
     test_ziyang_bars_batch_retry()
@@ -3963,8 +7221,11 @@ if __name__ == "__main__":
     test_vane_model_samples()
     test_vane_model_train_score()
     test_vane_model_ensure()
+    test_vane_zspace_guards_artifact_drift()
+    test_vane_refit_preserves_trained_at()
     test_auction_guard_and_parse()
     test_auction_collect_offline()
+    test_auction_all_skipped_not_collected()
     test_fstore_text_contract()
     test_mood_missing_pool_day()
     test_history_pool_source_label()
@@ -3979,8 +7240,53 @@ if __name__ == "__main__":
     test_round3_ziyang_guards()
     test_round4_optimization_equivalences()
     test_vane_turn_gate()
+    test_vane_turnover_breaker_granularity()
+    test_fetch_turnover_mixed_source_failure_propagates()
+    test_turnover_format_drift_counts_as_source_failure()
+    test_turnover_sina_schema_and_finite_gaps()
     test_trade_rules()
     test_mood_stages()
     test_concept_boards_parse()
     test_end_to_end_report()
+    test_clock_guards_timezone()
+    test_fstore_concurrent_same_target()
+    test_vane_pool_fetch_failure_aborts_registration()
+    test_outdir_propagation()
+    test_bypass_sync_failure_visible_in_report()
+    test_analyzer_board_kline_not_serialized()
+    test_vane_turnover_batch_write()
+    test_http_guard_and_sina_https()
+    test_http_guard_dns_jitter_retried()
+    test_calib_pvalue_df_switch()
+    test_cache_split_parts()
+    test_doctor_counts_low_price_sealed()
+    test_ziyang_limit_thresholds_single_source()
+    test_research_scan_universe_records()
+    test_cache_shard_generation_consistency()
+    test_spot_save_failure_invalidates_commit()
+    test_partial_spot_result_not_committed()
+    test_work_env_outdir_full_tree()
+    test_vane_pool_parse_failure_is_not_empty_pool()
+    test_pool_raw_positive_tc_empty_is_failure()
+    test_pool_raw_empty_pool_needs_explicit_tc_zero()
+    test_http_fresh_drops_pool_on_all_paths()
+    test_sync_status_structured_failure()
+    test_ziyang_auction_degraded_sync_status()
+    test_ziyang_internal_degradation_and_empty_calendar()
+    test_legion_prefetch_failure_enters_degraded_list()
+    test_legion_rerun_keeps_unresolved_degradation()
+    test_legion_full_rerun_keeps_unverified_old_degradation()
+    test_legion_v5_state_migration_first_early_return()
+    test_legion_probe_recovery_clears_probe_degradation()
+    test_history_pool_backfill_commits_result()
+    test_run_daily_batch_aggregates_exit_code()
+    test_prune_spares_fresh_tmp()
+    test_report_write_failure_propagates()
+    test_research_scan_env_outdir()
+    test_ziyang_xgb_train_error_propagates()
+    test_ziyang_ledger_backend_stratified()
+    test_ziyang_ensure_model_refuses_unusable_xgb_fallback()
+    test_ziyang_bars_cache_seat_independent()
+    test_ziyang_submodule_paths_rebind_on_outdir()
+    test_ziyang_memo_invalidated_on_rebind()
     print("\n全部离线测试通过")

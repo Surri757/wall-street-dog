@@ -58,22 +58,19 @@ def _row(code: str, rank: int, B: int = 4, arm: str = "A", **feat) -> dict:
 
 
 def _make_env():
+    """把 premium11 的落盘根指到临时目录（2026-12-02 复审 B-4 后改法）。
+
+    premium_data 的落盘路径此前是模块级常量（硬编码 <ROOT>/out/...），现改为
+    **运行时**从 vane.config.PREMIUM_DIR 派生（--out 透传要求）。故隔离点从
+    「改模块常量」上移到「改 vane.config.PREMIUM_DIR」——与生产取数路径同源。
+    """
     tmp = tempfile.mkdtemp()
-    orig = {k: getattr(PD, k) for k in
-            ("PREMIUM_DIR", "UNIVERSE_DIR", "MINUTE_DIR", "LABELS_CSV",
-             "AUDIT_JSON", "AUDIT_LOG", "SHADOW_JSON", "LEDGER_JSON")}
-    PD.PREMIUM_DIR = tmp
-    PD.UNIVERSE_DIR = os.path.join(tmp, "universe")
-    PD.MINUTE_DIR = os.path.join(tmp, "minute")
-    PD.LABELS_CSV = os.path.join(tmp, "labels.csv")
-    PD.AUDIT_JSON = os.path.join(tmp, "data_audit.json")
-    PD.AUDIT_LOG = os.path.join(tmp, "data_audit.log")
-    PD.SHADOW_JSON = os.path.join(tmp, "shadow_daily.json")
-    PD.LEDGER_JSON = os.path.join(tmp, "forward_ledger.json")
+    import vane.config as VC
+    orig = VC.PREMIUM_DIR
+    VC.PREMIUM_DIR = tmp
 
     def restore():
-        for k, v in orig.items():
-            setattr(PD, k, v)
+        VC.PREMIUM_DIR = orig
         shutil.rmtree(tmp, ignore_errors=True)
 
     return tmp, restore
@@ -146,6 +143,244 @@ def test_zero_trade_judged_by_endpoint_cumulative():
 
 
 # ---------- 2. 宇宙快照：幂等/冻结/特征留存 ----------
+
+def test_production_path_fills_old_promo_p_and_trains():
+    """生产链必须能训出 premium11（2026-12-01 修复：old_promo_p 生产路径从未被填充）。
+
+    生产链：vane/__init__ → premium_model.daily_shadow → premium_data.record_signal
+    传入的行**只有 model_score**（旧晋级模型的 logit），从无 old_promo_p ——
+    premium_model._train_subset（缺 old_promo_p 即整行剔除）把训练集清空，
+    生产路径上 fit 恒 insufficient_train（实测 n_rows=0，drop_reasons
+    {'old_promo_p_nonnumeric': 1}），A 臂（rank_arms 的 A_top3）恒为空。
+    此前测试之所以绿：tests/test_vane_premium_model.py 手工构造了带 old_promo_p
+    的记录，从未走生产路径。
+
+    本测试走完整生产路径：record_signal(生产行) → collect_due(结算) → fit，
+    断言训练行数 > 0（样本门过得去）。
+    """
+    import vane.premium_model as PM
+
+    tmp, restore = _make_env()
+    try:
+        cal: list = []
+        d = dt.date(2026, 11, 2)
+        while len(cal) < 26:
+            if d.weekday() < 5:
+                cal.append(d)
+            d += dt.timedelta(days=1)
+        sig_days = cal[:14]
+        codes = ["600001", "600002", "600003"]
+
+        def _prod_row(code, rank, score):
+            """生产形态的行：只有 model_score，**没有** old_promo_p。"""
+            r = {"code": code, "name": f"票{code}", "B": 4, "group": "4to5",
+                 "rank": rank, "arm": "A", "close": 10.0,
+                 "model_version": "vane-3d-2-lr05-platt", "model_score": score,
+                 "old_model_version": "vane-3d-2-lr05-platt"}
+            r.update({"span": 4, "breaks": 0, "seal_ratio": 0.31, "fbt_min": 93,
+                      "log_close": 2.3, "log_ltsz": 20.1, "mkt_height": 5,
+                      "mkt_two_plus": 12, "ind_zt_count": 3, "ind_max_b": 4,
+                      "height_trend": 1.0})
+            return r
+
+        for i, sd in enumerate(sig_days):
+            rows = [_prod_row(c, j + 1, -1.0 + 0.3 * i + 0.1 * j)
+                    for j, c in enumerate(codes)]
+            res = PD.record_signal(sd.isoformat(), rows)
+            assert res["status"] == "recorded", res
+        # 宇宙行里 old_promo_p 已由旧模型 logit 还原
+        uni = PD.load_universe(sig_days[0].isoformat())
+        assert uni and all(u["old_promo_p"] is not None for u in uni), uni
+        assert all(0.0 < u["old_promo_p"] < 1.0 for u in uni), uni
+
+        # 结算：每个信号日 → T+1 全日 + T+2 首 20 分钟
+        day_map = {f"{x:%Y%m%d}": day_points(10.0 if k % 2 == 0 else 10.5)
+                   for k, x in enumerate(cal)}
+        stats = PD.collect_due(today=cal[-1], calendar=cal,
+                               fetch_minute=_fake_minute(day_map),
+                               include_proxy=False)
+        assert stats["records"] == len(sig_days) * len(codes), stats
+        labels = PD.load_labels("minute20")
+        assert len(labels) == len(sig_days) * len(codes), len(labels)
+        assert all(r["old_promo_p"] not in (None, "") for r in labels), \
+            "标签行没有 old_promo_p → 训练集会被整行剔除"
+
+        # 训练：训练信号日 ≥10、已结算 ≥30 → 必须过样本门
+        art = PM.fit(labels, cal[13].isoformat(), kind="P1", layer="minute20")
+        assert art["n_rows"] > 0, art
+        assert art["ok"], art
+    finally:
+        restore()
+    print("PASS production_path_fills_old_promo_p_and_trains")
+
+
+def test_settled_row_not_overwritten_after_window_slides_out():
+    """已结算标签行在窗口滑出后重跑，net_ret 必须保持（2026-12-01 修复）。
+
+    上游分时只保留近 5 个交易日（datasources/auction.RETENTION_DAYS=5）。已结算
+    行（exit_status=exited、unresolved_flag=0）在若干天后重跑 collect_due 时，
+    exit_d 被重算成 exec_d 的下一交易日 → 该日已在 5 日窗口外 → exit_points=None
+    → exit_status=nodata、net_ret=None → **覆盖掉原本已结算的 net_ret**
+    （实测：第 1 次 net_ret=-0.00152/unresolved=0；第 2 次 net_ret 空/unresolved=1）。
+
+    后果：premium_model._clean_train 把 net_ret 非有限的行整行剔除 → 训练集随
+    时间单调流失。
+    """
+    tmp, restore = _make_env()
+    try:
+        PD.record_signal(SIG, [_row("600001", 1)], now=dt.date(2026, 11, 20))
+        # 第一次：exec/exit 分时都在 → 结算出 net_ret
+        day_map = {"20261123": day_points(10.0), "20261124": day_points(10.5)}
+        PD.collect_due(today=dt.date(2026, 11, 25), calendar=CAL,
+                       fetch_minute=_fake_minute(day_map),
+                       fetch_daily=_fake_bars({EXEC: 10.0, EXIT: 10.5}),
+                       include_proxy=False)
+        lab = PD.load_labels("minute20")
+        assert len(lab) == 1, lab
+        first_net = lab[0]["net_ret"]
+        assert first_net not in (None, ""), lab
+        assert lab[0]["exit_status"] == "exited"
+        assert str(lab[0]["unresolved_flag"]) == "0"
+
+        # 第二次：exit 日已滑出上游保留窗 → 已结算行不得被覆盖
+        PD.collect_due(today=dt.date(2026, 11, 26), calendar=CAL,
+                       fetch_minute=_fake_minute({"20261123": day_points(10.0)}),
+                       fetch_daily=_fake_bars({EXEC: 10.0, EXIT: 10.5}),
+                       include_proxy=False)
+        lab2 = PD.load_labels("minute20")
+        assert len(lab2) == 1, lab2
+        assert lab2[0]["net_ret"] == first_net, (lab2[0], first_net)
+        assert lab2[0]["exit_status"] == "exited", lab2[0]
+        assert str(lab2[0]["unresolved_flag"]) == "0", lab2[0]
+    finally:
+        restore()
+    print("PASS settled row not overwritten after window slides out")
+
+
+def test_settled_legacy_label_promo_backfilled():
+    """升级前已结算标签缺 old_promo_p 必须回填（复审#8）：只补特征、不改结果。
+
+    升级前落盘的已结算行（exited/unresolved=0）写在 old_prob_of 回填逻辑存在
+    之前，old_promo_p 永久为空 → premium_model._train_subset/_row_finite 整行
+    剔除 → 历史样本永久流失。collect_due 的 settled 分支须从快照 model_score
+    选择性回填（minute20 与 proxy 两层同口径），net_ret/status 等结果字段不动。
+    """
+    import vane.premium_model as PM
+
+    feats = {"span": 4, "breaks": 0, "seal_ratio": 0.31, "fbt_min": 93,
+             "log_close": 2.3, "log_ltsz": 20.1, "mkt_height": 5,
+             "mkt_two_plus": 12, "ind_zt_count": 3, "ind_max_b": 4,
+             "height_trend": 1.0}
+    tmp, restore = _make_env()
+    try:
+        PD.record_signal(SIG, [_row("600001", 1, **feats)],
+                         now=dt.date(2026, 11, 20))
+        day_map = {"20261123": day_points(10.0), "20261124": day_points(10.5)}
+        bars = _fake_bars({EXEC: 10.0, EXIT: 10.5})
+        PD.collect_due(today=dt.date(2026, 11, 25), calendar=CAL,
+                       fetch_minute=_fake_minute(day_map), fetch_daily=bars)
+        # ── 构造「升级前」状态：快照只有 model_score、已结算标签 old_promo_p 为空 ──
+        upath = PD._universe_path(SIG)
+        snap = PD.fstore.read_json(str(upath))
+        for r in snap["rows"]:
+            r["old_promo_p"] = None
+        PD.fstore.write_json(str(upath), snap)
+        labels = PD._load_labels()
+        assert len(labels) == 2, labels            # minute20 + approx_open
+        for r in labels:
+            assert r["exit_status"] == "exited", r
+            r["old_promo_p"] = ""
+        PD._save_labels(labels)
+        keep = {(r["layer"], r["code"]): (r["net_ret"], r["exit_status"],
+                                          r["entry_status"], r["unresolved_flag"])
+                for r in labels}
+        # ── 重跑：settled 分支回填特征，结果字段逐位不变 ──
+        stats = PD.collect_due(today=dt.date(2026, 11, 26), calendar=CAL,
+                               fetch_minute=_fake_minute(day_map),
+                               fetch_daily=bars)
+        assert stats["promo_backfilled"] == 2, stats
+        after = PD._load_labels()
+        assert len(after) == 2, after
+        want = PD._sigmoid(0.6)                    # 快照 model_score=0.6 → logit 还原
+        for r in after:
+            assert abs(float(r["old_promo_p"]) - want) < 1e-9, r
+            assert (r["net_ret"], r["exit_status"], r["entry_status"],
+                    r["unresolved_flag"]) == keep[(r["layer"], r["code"])], r
+        # 训练层不再剔除这两行（回填前 _train_subset 因 old_promo_p=None 跳过）
+        sub = PM._train_subset(after, "2026-11-26", "minute20")
+        assert len(sub) == 1, sub
+        ok, why = PM._row_finite(sub[0])
+        assert ok, why
+        # 已有有效 old_promo_p 的行不被回填覆盖（选择性：只补缺失/非有限）
+        stats2 = PD.collect_due(today=dt.date(2026, 11, 26), calendar=CAL,
+                                fetch_minute=_fake_minute(day_map),
+                                fetch_daily=bars)
+        assert stats2["promo_backfilled"] == 0, stats2
+    finally:
+        restore()
+    print("PASS settled legacy label promo backfilled")
+
+
+def test_settled_proxy_promo_backfilled_when_daily_k_fails():
+    """已结算 proxy 行回填不受今日日K成功门控（复审#8）。
+
+    此前 settled-proxy 的 old_promo_p 回填被关在 `if px["net_ret"] is not None`
+    门内：今日日K断连/缺开盘 → 重算不出 net_ret → 回填永不触发，升级前结算的
+    proxy 行永久缺特征 → 训练层整行剔除。minute20 层回填本就无条件，两层须同
+    口径。本测试令重跑日K失败（fetch_daily 抛错），断言 proxy 行仍被回填、
+    结果字段逐位不动。
+    """
+    feats = {"span": 4, "breaks": 0, "seal_ratio": 0.31, "fbt_min": 93,
+             "log_close": 2.3, "log_ltsz": 20.1, "mkt_height": 5,
+             "mkt_two_plus": 12, "ind_zt_count": 3, "ind_max_b": 4,
+             "height_trend": 1.0}
+    tmp, restore = _make_env()
+    try:
+        PD.record_signal(SIG, [_row("600001", 1, **feats)],
+                         now=dt.date(2026, 11, 20))
+        day_map = {"20261123": day_points(10.0), "20261124": day_points(10.5)}
+        bars = _fake_bars({EXEC: 10.0, EXIT: 10.5})
+        PD.collect_due(today=dt.date(2026, 11, 25), calendar=CAL,
+                       fetch_minute=_fake_minute(day_map), fetch_daily=bars)
+        # 构造「升级前」状态：快照只有 model_score、两层已结算标签 old_promo_p 为空
+        upath = PD._universe_path(SIG)
+        snap = PD.fstore.read_json(str(upath))
+        for r in snap["rows"]:
+            r["old_promo_p"] = None
+        PD.fstore.write_json(str(upath), snap)
+        labels = PD._load_labels()
+        assert len(labels) == 2, labels            # minute20 + approx_open
+        keep = {}
+        for r in labels:
+            assert r["exit_status"] == "exited", r
+            r["old_promo_p"] = ""
+            keep[(r["layer"], r["code"])] = (
+                r["net_ret"], r["exit_status"], r["entry_status"],
+                r["unresolved_flag"])
+        PD._save_labels(labels)
+
+        # ── 重跑：今日日K断连（fetch_daily 抛错，proxy 重算不出 net_ret）──
+        def _boom(code, today=None):
+            raise RuntimeError("日K断连")
+
+        stats = PD.collect_due(today=dt.date(2026, 11, 26), calendar=CAL,
+                               fetch_minute=_fake_minute(day_map),
+                               fetch_daily=_boom)
+        # 两层都回填（此前 proxy 被 net_ret 门挡住 → 只回填 minute20=1）
+        assert stats["promo_backfilled"] == 2, stats
+        after = PD._load_labels()
+        assert len(after) == 2, after
+        want = PD._sigmoid(0.6)                    # 快照 model_score=0.6 → logit 还原
+        for r in after:
+            assert abs(float(r["old_promo_p"]) - want) < 1e-9, r
+            assert (r["net_ret"], r["exit_status"], r["entry_status"],
+                    r["unresolved_flag"]) == keep[(r["layer"], r["code"])], r
+        proxy = next(r for r in after if r["layer"] == "approx_open")
+        assert abs(float(proxy["old_promo_p"]) - want) < 1e-9, proxy
+    finally:
+        restore()
+    print("PASS settled proxy promo backfilled when daily k fails")
+
 
 def test_record_signal_roundtrip_freeze_and_features():
     tmp, restore = _make_env()
@@ -336,10 +571,25 @@ def test_truncated_minute_not_persisted():
 # ---------- 7. 真实 pkl 只读回放（缺配对 T+2，不伪造标签） ----------
 
 def test_real_pkl_replay_readonly():
-    report = PD.replay_real_minute()
-    if report["codes"] == 0:
-        print("SKIP 既有竞价分钟 pkl 目录为空")
+    """真实原料只读回放（复审#15）：固定只读夹具，不再读生产目录。
+
+    此前 replay_real_minute() 读 conftest 重定向后的 AC.MINUTE_DIR（恒空）
+    → codes==0 提前 return → 永久假绿（回放逻辑从未被 CI 覆盖）。现在回放
+    提交在仓库的合成夹具 tests/fixtures/minute_replay/；夹具缺失时显式
+    skip（pytest.skip / 脚本模式打印 SKIP），不得静默当通过。
+    """
+    fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "fixtures", "minute_replay")
+    if not os.path.isdir(fixture) or not any(
+            f.endswith(".pkl") for f in os.listdir(fixture)):
+        msg = "回放夹具缺失（tests/fixtures/minute_replay/*.pkl）"
+        if "pytest" in sys.modules:
+            import pytest
+            pytest.skip(msg)
+        print(f"SKIP {msg}")
         return
+    report = PD.replay_real_minute(source_dir=fixture)
+    assert report["codes"] > 0, report
     assert report["monotone_ok"] == report["codes"]
     for day in report["days"]:
         for s in day["samples"]:
@@ -416,7 +666,7 @@ def test_forward_ledger_arms_idempotent():
              "A_picks": [{"rank": 1, "code": "600001", "score": 1.1}],
              "B1_picks": [], "B0_picks": []},
         ]
-        fstore.write_json(str(PD.SHADOW_JSON), shadow)
+        fstore.write_json(str(PD.shadow_json()), shadow)
 
         stats = PD.sync_forward_ledger()
         assert stats["records"] == len(PD.load_forward())
@@ -504,9 +754,20 @@ def test_forward_ledger_arms_idempotent():
 
 
 def main():
+    # 运行目录隔离（2026-12-02 复审 B-1）：与 pytest 入口（tests/conftest.py）
+    # 同源——脚本入口此前只隔离 premium11 自己的目录，交易日历副本等仍会写进
+    # 真实 out/。都走 outdir.configure 整树下发。
+    import tempfile
+
+    import outdir
+    outdir.configure(tempfile.mkdtemp(prefix="zc_premium_data_out_"))
     test_vwap_full_day_and_window_basic()
     test_validate_detects_corruption()
     test_zero_trade_judged_by_endpoint_cumulative()
+    test_production_path_fills_old_promo_p_and_trains()
+    test_settled_row_not_overwritten_after_window_slides_out()
+    test_settled_legacy_label_promo_backfilled()
+    test_settled_proxy_promo_backfilled_when_daily_k_fails()
     test_record_signal_roundtrip_freeze_and_features()
     test_collect_due_settled_flow_and_proxy_isolation()
     test_one_word_unfilled_is_settled_cash_slot()

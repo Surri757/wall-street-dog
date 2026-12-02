@@ -15,6 +15,7 @@ import datetime as dt
 import os
 
 import cache_store
+import outdir
 from config import DEFAULT_WORKERS, ROLLING_DAYS
 from data_source import cache_is_valid, resolve_trade_date, trade_calendar
 from pipeline import run_day as collect_data  # 入口层不互调：直接用流水线
@@ -22,7 +23,12 @@ from pipeline import sync_bypass_modules
 from report import write_report
 from termstyle import weekday_cn
 
-OUT_DIR = "out"
+# 输出目录：统一走 outdir（--out / 环境变量 WSD_OUT_DIR 生效）——此前硬编码
+# "out"，与 main --out 分叉成两棵树（池存档/日历副本/vane 落盘各写各的）。
+# 必须用 configure 而非 current（复审#2）：current 只解析路径，不下发整树——
+# WSD_OUT_DIR 时主缓存/报告写自定义目录，但池存档/日历/vane/auction/ziyang
+# 仍写默认 out，继续污染默认生产树。
+OUT_DIR = outdir.configure(None)
 
 
 def _show_report(trade_date: dt.date, latest: dt.date, results, skipped, cands,
@@ -31,7 +37,7 @@ def _show_report(trade_date: dt.date, latest: dt.date, results, skipped, cands,
     # 实现在 pipeline.sync_bypass_modules——此前 work 与 main 各手抄一份清单，
     # work 曾因此漏挂 vane，风向标行在交互模式缺席
     if trade_date == latest:
-        sync_bypass_modules(trade_date, calendar=calendar)
+        sync_bypass_modules(trade_date, calendar=calendar, out_dir=OUT_DIR)
     from pipeline import load_spot
     _txt, csv_path, colored = write_report(
         results, skipped, cands, trade_date,
@@ -66,10 +72,10 @@ def _ask_yes_no(trade_date: dt.date, latest: dt.date, workers: int, cal) -> None
         return
     _show_report(trade_date, latest, results, skipped, cands, ctx, calendar=cal)
     from pipeline import run_calibrate_quiet
-    run_calibrate_quiet()
+    run_calibrate_quiet(OUT_DIR)
     if os.environ.get("WORK_WITH_RESEARCH") == "1":
         from pipeline import run_research_update_quiet
-        run_research_update_quiet()
+        run_research_update_quiet(OUT_DIR)
 
 
 def _menu(status, latest: dt.date, workers: int, cal) -> None:
@@ -110,10 +116,10 @@ def _menu(status, latest: dt.date, workers: int, cal) -> None:
         status[idx] = (trade_date, True)
         _show_report(trade_date, latest, results, skipped, cands, ctx, calendar=cal)
         from pipeline import run_calibrate_quiet
-        run_calibrate_quiet()
+        run_calibrate_quiet(OUT_DIR)
         if os.environ.get("WORK_WITH_RESEARCH") == "1":
             from pipeline import run_research_update_quiet
-            run_research_update_quiet()
+            run_research_update_quiet(OUT_DIR)
 
 
 def main():

@@ -223,6 +223,16 @@ _WATCH_BUYABILITY = {"ok": 30, "hard": 12, "none": 0,
                      "打板": 26, "+5%盯盘": 24}
 
 
+def _up5_price(close: float) -> float:
+    """+5% 触发价（昨收 ×1.05，交易所四舍五入到分）——与判定口径同源。
+
+    裸算 close*1.05 在 1253/99999 = 1.25% 的价位上低一分钱；报告写的
+    「冲+5%≈X」必须与系统实际判定门槛一致（同一区块就写着「两关：①开盘<+5%
+    ②冲+5%时实时量比≤0.8买」）。口径唯一实现见 trade_rules.limit_price。
+    """
+    return trade_rules.limit_price(close, 0.05)
+
+
 def _watch_score(r: dict, tags: list[str], zy_rank: int | None = None) -> int:
     """统一关注分：模式强度 + 可买性。分数是排序依据，不是收益预测。"""
     base = (r.get("board_score") or 0) * 0.7 if "龙头" in tags else 0.0
@@ -325,7 +335,8 @@ def _watchlist_lines(board: list, slam: list, watch_rows: list,
                              f"·{e.get('zy_score', 0):.1f}")
             desc = e.get("zy_tags", "")
         else:
-            flag = (T.cyan(f"冲5%≈{close * 1.05:.2f}") if close > 0 else "")
+            # 冲5%价与判定口径同源（trade_rules.limit_price，理由同 _up5_price）
+            flag = (T.cyan(f"冲5%≈{_up5_price(close):.2f}") if close > 0 else "")
             desc = "·".join(x for x in (lb_s, vr_s) if x)
         lines.append(f"  {i}. {e['score']:>3}分 {code_s} {name} [{tag_s}] {flag} {desc}")
     if len(order) > WATCHLIST_SHOW:
@@ -366,6 +377,40 @@ def _load_bucket_stats(out_dir: str) -> dict:
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _bypass_failure_lines(out_dir: str, trade_date: dt.date) -> list[str]:
+    """旁路模块同步失败提示（紫阳 / 风向标 / 竞价采集）。
+
+    此前 pipeline.sync_bypass_modules 的兜底 except 只写 stdout → 主报告里
+    对应区块**整节省略**，读者分不清「今天没信号」与「模块挂了」。现在
+    sync_bypass_modules 留痕 out/sync_status.json，这里据此明示。
+    文件缺失/读坏/日期不符 → []（不是本轮的问题，不提示）。
+    """
+    import json
+    try:
+        with open(os.path.join(out_dir, "sync_status.json"), encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(st, dict) or st.get("date") != trade_date.isoformat():
+        return []
+    bad = [(k, str(v.get("error") or ""))
+           for k, v in (st.get("modules") or {}).items()
+           if isinstance(v, dict) and not v.get("ok")]
+    if not bad:
+        return []
+    names = {"ziyang": "紫阳", "vane": "风向标", "auction": "竞价采集"}
+    # 每模块一行 + 摘要截断：结构化失败（复审#5）的 error 是整句中文描述，
+    # 不截断会撑破 100 显示列版面守卫；异常类错误仍取冒号前的异常名
+    lines = []
+    for k, e in bad:
+        summary = e.split(":")[0]
+        if len(summary) > 18:
+            summary = summary[:17] + "…"
+        lines.append(T.dim(f"  ⚠ 旁路模块同步失败：{names.get(k, k)}（{summary}）"
+                           " —— 相关区块可能缺失"))
+    return lines
 
 
 def _block(lines: list[str], cands: list[dict], title: str, note: str = "",
@@ -551,9 +596,11 @@ def write_report(results: list[dict], skipped: list[dict], cands: list[dict],
         name = _pad(x.get("name", ""), 12)
         close = x.get("close", 0)
         vr_s = _pad(str(x.get("vol_ratio", "")), 5)
+        # 冲+5% 价与判定口径同源（理由同 _up5_price）
+        up5 = (_up5_price(float(close)) if close else 0.0)
         lines.append(f"  {star} {x['code']} {name} {lb_str}"
                     f"{shape_lab}量比{vr_s} {buy_lab} "
-                    f"收盘{close:>7.2f}  冲+5%≈{close * 1.05:.2f}")
+                    f"收盘{close:>7.2f}  冲+5%≈{up5:.2f}")
     if len(tomorrow) > 6:
         lines.append(T.dim(f"  …另有 {len(tomorrow) - 6} 只期望档位较低"))
     lines.append(T.dim("  两关：①开盘<+5% ②冲+5%时实时量比≤0.8买/0.8~1半仓/>1放弃"))
@@ -596,10 +643,14 @@ def write_report(results: list[dict], skipped: list[dict], cands: list[dict],
         vane_block = vane.section_lines(trade_date)
     except Exception:
         vane_block = []
+    # 旁路模块同步失败提示：此前失败只打 stdout，报告里整节省略 → 读者分不清
+    # 「今天没信号」与「模块挂了/数据缺了」。pipeline.sync_bypass_modules 留痕
+    # out/sync_status.json，这里据此明示。
+    bypass_warn = _bypass_failure_lines(out_dir, trade_date)
     # 明日关注清单紧跟决策摘要：四个模式（龙头/打板/+5%盯盘/紫阳甄选）的票
     # 统一关注分排序合并成一张名单（≤WATCHLIST_SHOW 只）——分数越高越看好。
     watch = _watchlist_lines(board, slam, tomorrow, zy_rows)
-    lines[head:head] = vane_block + summary + watch
+    lines[head:head] = vane_block + bypass_warn + summary + watch
 
     # ▎台账核账区（复盘末尾统一展示：买卖记录与累计成绩属事后对账）
     # 入口在 ledger.tracking_sections：持进程互斥锁更新两本账，单本账异常不拖垮报告
@@ -625,6 +676,10 @@ def write_report(results: list[dict], skipped: list[dict], cands: list[dict],
     # 94 行带 ESC），编辑器打开全是 [2m/[91m 噪音、grep 区块标题也要先剥码。
     # 彩色版通过第三个返回值交给调用方直接打印，不再读回文件。
     plain = T.strip_ansi(txt)
+    # 报告落盘失败必须**向上抛**（2026-12-02 复审#7）：此前只打印错误仍返回
+    # 路径，入口无条件打印「报告已生成」且退出码 0 —— 自动化会把磁盘上的旧
+    # 报告当成本轮结果。分析结果此时已存进滚动缓存（run_day 先 save_result），
+    # 抛出不会让整轮白跑：下次运行命中缓存，报告重写即可。
     fstore.write_text(txt_path, plain)
 
     def _csv_row(r: dict) -> dict:
@@ -644,7 +699,8 @@ def write_report(results: list[dict], skipped: list[dict], cands: list[dict],
 
     rows = [_csv_row(r) for r in results] + [_csv_row(r) for r in skipped]
     df_out = pd.DataFrame(rows, columns=CSV_COLUMNS)
-    fstore.write_dataframe_csv(csv_path, df_out)      # 原子写，报告中途被杀不留半截 CSV
+    # CSV 与 TXT 同为必需输出：失败同样上抛（复审#7），不得静默留旧文件
+    fstore.write_dataframe_csv(csv_path, df_out)  # 原子写，报告中途被杀不留半截 CSV
 
     # 信号自动归档：滚动缓存只留 3 个交易日，历史信号必须落盘才能做事后胜率校准
     # （归档为每日证据资产，原子写防截断）

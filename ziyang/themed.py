@@ -21,8 +21,16 @@ import pandas as pd
 
 from . import config as C
 
-EVENTS_CSV = os.path.join(C.DATA_DIR, "ths_events.csv")
-FEAT_CSV = os.path.join(C.DATA_DIR, "ths_feat_daily.csv")
+def events_csv() -> str:
+    """题材事件表路径（**运行时**取 config，--out / 席位切换即时生效）。"""
+    return os.path.join(C.DATA_DIR, "ths_events.csv")
+
+
+def feat_csv() -> str:
+    """题材特征表路径（运行时取，--out / 席位切换即时生效）。"""
+    return os.path.join(C.DATA_DIR, "ths_feat_daily.csv")
+
+
 _MB = C.MAIN_BOARD_PREFIXES   # 主板口径（包内单一源，此前 4 处手抄）
 _K = 5                    # 贝叶斯收缩强度（deep5 题材席标定）
 _WINDOWS = (90, 30)
@@ -33,8 +41,8 @@ def _build_ths_events() -> pd.DataFrame:
     import glob
     import re
     frames = []
-    for g in (os.path.join(C.ROOT, "out", "research", "ziyang", "deep4", "ths_pool_*.csv"),
-              os.path.join(C.ROOT, "out", "research", "ziyang", "ths_pool", "*.csv")):
+    for g in (os.path.join(C.DEEP4_DIR, "ths_pool_*.csv"),
+              os.path.join(C.ZIYANG_DIR, "ths_pool", "*.csv")):
         for f in sorted(glob.glob(g)):
             try:
                 df = pd.read_csv(f, dtype={"code": str}, encoding="utf-8-sig")
@@ -110,7 +118,7 @@ def _rolling_tag_unions(ev: pd.DataFrame) -> dict:
 def build_features() -> str:
     """全量重算题材特征表（训练/推理共读；重训前调用一次）。"""
     ev = _build_ths_events()
-    fstore.write_dataframe_csv(EVENTS_CSV, ev)
+    fstore.write_dataframe_csv(events_csv(), ev)
     ign = _union_ignition_codes()
 
     # 标签 lift 图：date → {tag: 收缩 lift}，只用 date 以前窗口内的点火标签频次
@@ -151,9 +159,9 @@ def build_features() -> str:
     out = pd.DataFrame(rows).pivot_table(index=["date", "code"], columns="win",
                                          values="val").reset_index()
     out.columns = ["date", "code", "theme30_b", "theme_max_b"]
-    fstore.write_dataframe_csv(FEAT_CSV, out)
+    fstore.write_dataframe_csv(feat_csv(), out)
     print(f"ths_feat_daily.csv: {len(out)} 行（覆盖 {out['date'].nunique()} 日）")
-    return FEAT_CSV
+    return feat_csv()
 
 
 if __name__ == "__main__":
@@ -171,12 +179,12 @@ def attach_theme_features(rows: list[dict], trade_date) -> None:
     d = trade_date.isoformat()
     d90 = (trade_date - _dt.timedelta(days=90)).isoformat()
     d30 = (trade_date - _dt.timedelta(days=30)).isoformat()
-    if not os.path.exists(FEAT_CSV):
+    if not os.path.exists(feat_csv()):
         for r in rows:
             r["theme_max_b"] = r["theme30_b"] = 0.0
         return
     try:
-        f = pd.read_csv(FEAT_CSV, dtype={"code": str}, encoding="utf-8-sig")
+        f = pd.read_csv(feat_csv(), dtype={"code": str}, encoding="utf-8-sig")
         f["code"] = f["code"].str.zfill(6)
         f = f[f["date"] < d]                        # 只用当日以前
     except Exception:                                # noqa: BLE001 表损坏不阻断
@@ -205,7 +213,7 @@ def attach_theme_features(rows: list[dict], trade_date) -> None:
 # 或伤 RECALL 门或增益减半，不取。数据源与 themed 同池（deep4 历史 + 生产
 # ths_pool/），池文件缺失时特征列全缺失→中位数填充→安全回滚。
 _TP_FEATS = ("tp_touch", "tp_am")
-_TP_TOUCH_TH, _TP_SEAL_TH = 9.5, 9.8   # 触板=股性口径 9.5；封板=生产 9.8
+_TP_TOUCH_TH, _TP_SEAL_TH = C.ZT_GENE_APPROX, C.LIMIT_UP_APPROX   # 触板=股性口径；封板=生产（单一源，复审#16）
 
 
 def _parse_tp(s) -> tuple | None:
@@ -241,8 +249,7 @@ def _tp_store() -> dict:
     import re as _re
     store: dict = {}
     seen: set = set()
-    pats = (os.path.join(C.ROOT, "out", "research", "ziyang", "deep4",
-                         "ths_pool_*.csv"),
+    pats = (os.path.join(C.DEEP4_DIR, "ths_pool_*.csv"),
             os.path.join(C.DATA_DIR, "ths_pool", "*.csv"))
     for pat in pats:
         for f in sorted(_glob.glob(pat)):

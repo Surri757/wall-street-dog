@@ -22,6 +22,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import redirect_stderr
 
+import clock
 import fstore
 import pandas as pd
 import requests
@@ -49,15 +50,13 @@ def _http() -> requests.Session:
 def now_cn() -> dt.datetime:
     """北京时间（naive）：全部盘中/发布守卫统一用此钟。
 
-    此前 5 处守卫用裸 dt.datetime.now()——宿主机非北京时区（如 UTC 服务器）
-    时 15:05/19:30 守卫整体平移，会造成「席位当日买入不可见→miss 冻结」
-    这类守卫本要防的事故。zoneinfo 不可用时退回本地钟（行为同旧版）。
+    2026-12-02：改引用**根级公共实现** clock.now_cn（零依赖叶子模块，与本
+    模块早已 import 的 fstore 同级，不引入主 config → 模块隔离不受影响）。
+    此前主工程 5 处守卫用裸 dt.datetime.now()——宿主机非北京时区（如 UTC
+    服务器）时 15:05/19:30 守卫整体平移，会造成「盘中快照被当收盘数据落盘」
+    「席位当日买入不可见→miss 冻结」这类守卫本要防的事故。
     """
-    try:
-        from zoneinfo import ZoneInfo
-        return dt.datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
-    except Exception:                              # noqa: BLE001 无 tz 数据退本地钟
-        return dt.datetime.now()
+    return clock.now_cn()
 
 
 def is_main_board(code: str) -> bool:
@@ -300,12 +299,17 @@ def _rows_to_snapshot(rows) -> pd.DataFrame:
     return df
 
 
+def _close_time() -> dt.time:
+    """收盘确认时刻（15:00 + 收盘缓冲分钟，来自 config 的单一常量）。"""
+    return dt.time(*C.AFTER_CLOSE_TIME)
+
+
 def _snap_reusable(mtime: dt.datetime, now: dt.datetime, anchor: dt.date) -> bool:
     """磁盘快照可否直接复用：拉取时刻与当前都落在 anchor 收盘后窗口内
     （anchor 15:05 ～ 次日 09:15）。收盘后快照是静态的，同晚间/跨零点重跑
     复用即为当日真值（跨零点新拉反而拿到次日盘前滚动数据）；开盘后
     （≥09:15）不再复用。下游 snapshot_is_fresh 仍会做涨幅探测兜底。"""
-    lo = dt.datetime.combine(anchor, dt.time(15, 5))
+    lo = dt.datetime.combine(anchor, _close_time())
     hi = lo + dt.timedelta(hours=18, minutes=10)
     return lo <= mtime <= now < hi
 
@@ -372,7 +376,7 @@ def _load_snapshot_cache() -> pd.DataFrame | None:
 def archive_signal_files() -> list[tuple[dt.date, str]]:
     """主工程每日信号归档 (日期, 路径) 列表（含涨停池/炸板池等候选明细）。"""
     out = []
-    for f in _glob.glob(os.path.join(C.ROOT, "out", "archive", "signals_*.csv")):
+    for f in _glob.glob(os.path.join(C.ARCHIVE_DIR, "signals_*.csv")):
         m = _re.search(r"(\d{8})\.csv$", f)
         if m:
             out.append((dt.datetime.strptime(m.group(1), "%Y%m%d").date(), f))
@@ -688,6 +692,14 @@ def _fetch_bars_range(code: str, beg: str, end: str,
 
 
 def load_bars_cache() -> dict:
+    # 复审#13：缓存移到席位无关共享根后，一次性接管旧席位目录下的存量件
+    # （不接管则切换后首跑全市场日K重拉，约 5-10 分钟）。
+    legacy = os.path.join(C.RESEARCH_DIR, "ziyang", "bars_cache.pkl")
+    if not os.path.exists(C.BARS_CACHE_PKL) and os.path.exists(legacy):
+        try:
+            os.replace(legacy, C.BARS_CACHE_PKL)
+        except OSError:
+            pass
     if os.path.exists(C.BARS_CACHE_PKL):
         try:
             with open(C.BARS_CACHE_PKL, "rb") as f:
@@ -1033,7 +1045,7 @@ def _last_trade_from_cal(cal: dict, today: dt.date, now_t: dt.time) -> dt.date:
         if cal.get(d.isoformat()):
             break
         d -= dt.timedelta(days=1)
-    if d == today and now_t < dt.time(15, 5):
+    if d == today and now_t < _close_time():
         d -= dt.timedelta(days=1)
         for _ in range(20):
             if cal.get(d.isoformat()):
@@ -1048,19 +1060,42 @@ def last_trade_date() -> dt.date:
     交易日历优先（baostock，磁盘缓存零网络——2026-09-18 从 akshare 迁入，
     消除其对新浪日历的网络依赖与节假日误差）；日历不可用时退回粗兜底：
     today，盘前（<15:05）再减一天（容忍±假日误差，仅影响缓存效率）。
+
+    2026-12-02 复审 B-2：日期基准从宿主机本地日 `dt.date.today()` 改为
+    **北京日** `clock.cn_today()`。此前「本地日 + 北京时刻」混用：宿主机非北京
+    时区时（北京 00:00~08:00 = UTC 前一天 16:00~24:00），`dt.date.today()`
+    比北京日期早一天 → 与 now_cn() 的时刻不属于同一天 → 盘中守卫判错、
+    交易日多退一天。主工程早已全改 now_cn().date()，此处补齐最后两处。
     """
+    today = clock.cn_today()
     cal = _trade_cal()
     if cal:
-        return _last_trade_from_cal(cal, dt.date.today(), now_cn().time())
-    if now_cn().time() < dt.time(15, 5):
-        return dt.date.today() - dt.timedelta(days=1)
-    return dt.date.today()
+        return _last_trade_from_cal(cal, today, now_cn().time())
+    if now_cn().time() < _close_time():
+        return today - dt.timedelta(days=1)
+    return today
 
 
 _THS_POOL_DIR = os.path.join(C.DATA_DIR, "ths_pool")
 _THS_URL = "https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool"
 _THS_FIELDS = ("199112,10,9001,330323,330324,330325,9002,330329,"
                "133971,133970,1968584,3475914,9003,9004")
+
+
+def _rebind_paths() -> None:
+    """随 config.set_out_dir/use_seat 重绑本模块导入期路径常量（复审#7）。
+
+    快照缓存/交易日历/THS 池目录在 import 时按当时 C.DATA_DIR 算定；先于 --out
+    下发被导入时不重绑会读写旧输出树。由 config._bind_paths 调用（只重绑已导入者）。
+
+    同时作废 _IND_MAP_MEMO（复审#2）：行业映射扫的是**当时输出树**的归档信号
+    文件。只改路径常量而留着旧记忆，先在 A 树预热再切到 B，行业口径仍来自 A。
+    """
+    global _SNAPSHOT_CSV, _TRADE_CAL_CSV, _THS_POOL_DIR, _IND_MAP_MEMO
+    _SNAPSHOT_CSV = os.path.join(C.DATA_DIR, "snapshot_cache.csv")
+    _TRADE_CAL_CSV = os.path.join(C.DATA_DIR, "trade_calendar.csv")
+    _THS_POOL_DIR = os.path.join(C.DATA_DIR, "ths_pool")
+    _IND_MAP_MEMO = None
 
 
 def snapshot_ths_pool(trade_date: dt.date | None = None) -> str | None:

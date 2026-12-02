@@ -23,31 +23,90 @@ import io
 import json
 import os
 import pickle
+import shutil
 import time
+import uuid
 from pathlib import Path
 
 LOCK_STALE_SECONDS = 1800.0   # 运行锁龄期上限：长于最长复盘会话（含 --fill）
+
+_WRITE_ATTEMPTS = 3            # 原子写的最大尝试次数（占用/临时文件被抢走时重试）
 
 
 def _tmp_of(path: Path) -> Path:
     """同目录临时名，**保留原扩展名**：xgboost.save_model 等按扩展名选格式
     的写方（.json→文本 / 其他→UBJSON 二进制）写到 `x.tmp` 会静默变成二进制
-    ——2026-11-22 model_xgb.json 事故根因。命名为 `x.tmp.json`。"""
-    return path.with_name(f"{path.stem}.tmp{path.suffix}")
+    ——2026-11-22 model_xgb.json 事故根因。命名为 `x.<pid>.<rand>.tmp.json`。
+
+    **后缀唯一化（2026-12-02）**：此前临时名是确定性的 `x.tmp.json`。并发写
+    同一目标时，一个写者的 os.replace 会把另一个的 tmp 消费掉（实测 4 线程写
+    同一 target → 3 个 FileNotFoundError: 'report_latest.tmp.txt' ->
+    'report_latest.txt'），更糟的是 A 的 replace 可能发布 B 写到一半的内容
+    ——「原子写防半成品」的保证本身被破坏。后缀带 pid + 随机 hex 后，跨进程
+    / 跨线程互不冲突；扩展名仍在最后（写方按扩展名选格式的契约不变）。
+    """
+    return path.with_name(f"{path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+                          f".tmp{path.suffix}")
 
 
-def _replace(tmp_path: str, path: str) -> None:
-    # Windows：目标正被另一进程读（pickle.load/csv 打开中）时 os.replace 抛
-    # PermissionError——短重试覆盖读写交叠窗口，避免毁掉整轮已完成的分析
-    for i in range(3):
+def _cleanup(tmp: Path) -> None:
+    """清理残留的临时文件（失败路径不留垃圾）。"""
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+
+
+def _atomic_write(path: str, writer, backup: bool = False) -> None:
+    """原子写的唯一实现：写临时文件 → os.replace 发布。
+
+    writer(tmp_path) 负责把内容写到临时文件（自行决定序列化方式）。
+    backup=True 时额外保留上一代 .bak（用于不可再生产物：模型/画像）。
+
+    失败处理：
+    - PermissionError：目标正被另一进程读写（Windows 上 os.replace 会抛）→
+      短重试覆盖读写交叠窗口；
+    - FileNotFoundError：临时文件被并发写者抢走或被清理 → **重写一次**
+      （内容由 writer 重新生成，不会发布半成品）。
+    """
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    last_err: Exception | None = None
+    for attempt in range(_WRITE_ATTEMPTS):
+        tmp = _tmp_of(p)
         try:
-            os.replace(tmp_path, path)
+            writer(str(tmp))
+        except BaseException:
+            _cleanup(tmp)
+            raise
+        if backup and os.path.exists(str(p)):
+            # 用 copy 而非 rename：备份失败/替换失败时，旧件仍留在原位
+            # （此前 rename 会先搬走原件，替换失败即等于丢了上一代）
+            try:
+                shutil.copy2(str(p), str(p) + ".bak")
+            except OSError:
+                pass                    # 旧版被占用/只读：放弃备份不阻断写入
+        try:
+            os.replace(str(tmp), str(p))
             return
-        except PermissionError:
-            if i == 2:
-                raise
-            time.sleep(0.5)
+        except PermissionError as e:
+            last_err = e
+            _cleanup(tmp)
+        except FileNotFoundError as e:
+            # 临时文件被别人抢走（并发写者/清理进程）→ 重写一次
+            last_err = e
+            _cleanup(tmp)
+        if attempt < _WRITE_ATTEMPTS - 1:
+            time.sleep(0.5 if isinstance(last_err, PermissionError) else 0.05)
+    raise last_err if last_err else OSError(f"原子写失败: {path}")
 
+
+# 2026-12-02 复审 B-9：删掉 `_replace(tmp_path, path)`。它是**死代码**——
+# 全仓零调用点（生产与测试皆无），且其存在前提（调用方自己写好一个固定名字的
+# 临时文件、再交给 fstore 发布）已被 `_tmp_of` 的「pid+随机 hex 后缀唯一化」
+# 淘汰：外部调用方无法再预知临时文件名。保留它反而会让后来者以为「可以自己写
+# tmp 再发布」这条老路仍然有效。需要「写方自己序列化落盘」的场合一律用
+# `write_via` / `write_with_bak`（临时名由 fstore 内部生成，重试语义一致）。
 
 def write_text(path: str, text: str, encoding: str = "utf-8") -> None:
     """原子写文本（json/txt/报告/CSV 等全量重写）。
@@ -58,11 +117,12 @@ def write_text(path: str, text: str, encoding: str = "utf-8") -> None:
     "\\r\\n" 归一成 "\\n" 再写：落盘后每行恰好一个行终止符（Windows=CRLF），
     纯 "\\n" 文本（报告/JSON）的字节保持不变。
     """
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _tmp_of(p)
-    tmp.write_text(text.replace("\r\n", "\n"), encoding=encoding)
-    _replace(str(tmp), str(p))
+    payload = text.replace("\r\n", "\n")
+
+    def _w(tmp: str) -> None:
+        Path(tmp).write_text(payload, encoding=encoding)
+
+    _atomic_write(path, _w)
 
 
 def write_dataframe_csv(path: str, df) -> None:
@@ -81,7 +141,7 @@ def write_json(path: str, obj, indent: int = 1) -> None:
 
 
 def read_json(path: str, default=None):
-    """读 JSON 文件；不存在或损坏返回 default（调用方按「无该工件」处理）。
+    """读 JSON 文件；不存在或损坏返回 default（调用方按「没有就当没有」处理）。
 
     需要区分「损坏」并留痕的调用方（如模型旧件归档）自行 read_text +
     json.loads 捕获原异常——这里只服务「没有就当没有」的读点。
@@ -94,11 +154,10 @@ def read_json(path: str, default=None):
 
 def write_pkl(path: str, data) -> None:
     """原子写 pickle（滚动缓存）。"""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _tmp_of(p)
-    tmp.write_bytes(pickle.dumps(data))
-    _replace(str(tmp), str(p))
+    def _w(tmp: str) -> None:
+        Path(tmp).write_bytes(pickle.dumps(data))
+
+    _atomic_write(path, _w)
 
 
 def write_csv(path: str, cols: list, rows: list[dict],
@@ -111,23 +170,13 @@ def write_csv(path: str, cols: list, rows: list[dict],
     write_text(path, buf.getvalue(), encoding="utf-8-sig")
 
 
-def _write_tmp(path: str, writer) -> tuple[str, str]:
-    """写方落临时文件 → (临时文件, 目标)；由调用方决定是否备份后 replace。"""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _tmp_of(p)
-    writer(str(tmp))
-    return str(tmp), str(p)
-
-
 def write_via(path: str, writer) -> None:
     """原子写，内容由 writer(tmp_path) 自行序列化（不保留 .bak）。
 
     写方按 tmp_path 落盘的场合用：DataFrame.to_csv(path)、pickle.dump 等
     不宜先整份序列化成字符串的大对象。
     """
-    tmp, target = _write_tmp(path, writer)
-    _replace(tmp, target)
+    _atomic_write(path, writer)
 
 
 def write_with_bak(path: str, writer) -> None:
@@ -135,13 +184,8 @@ def write_with_bak(path: str, writer) -> None:
 
     writer(tmp_path) 负责把内容写到 tmp；本函数先备份旧版再 replace。
     """
-    tmp, target = _write_tmp(path, writer)
-    if os.path.exists(target):
-        try:
-            os.replace(target, target + ".bak")
-        except OSError:
-            pass                    # 旧版被占用/只读：放弃备份不阻断写入
-    _replace(tmp, target)
+    _atomic_write(path, writer, backup=True)
+
 
 
 @contextlib.contextmanager

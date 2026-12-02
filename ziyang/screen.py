@@ -222,13 +222,13 @@ def build_universe(snapshot: pd.DataFrame | None, bars_cache: dict,
         f = feats_from_bars(b, trade_date, back=0, float_shares=shares)
         if f is None:
             continue
-        # 股性特征（v2.0）：近60日涨停基因（≥9.5 近似）次数与最大连板
+        # 股性特征（v2.0）：近60日涨停基因（≥C.ZT_GENE_APPROX 近似）次数与最大连板
         i_f = idx_on(b, trade_date)
         zt60 = maxlb60 = 0
         if i_f is not None and i_f >= 1:
             cl = b["close"].astype(float)
             pc = (cl / cl.shift(1) - 1.0) * 100.0
-            is_zt = pc >= 9.5
+            is_zt = pc >= C.ZT_GENE_APPROX
             lb, cnt = [], 0
             for ok in is_zt:
                 cnt = cnt + 1 if ok else 0

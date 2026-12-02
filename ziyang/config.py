@@ -7,6 +7,17 @@
 from __future__ import annotations
 
 import os
+import sys
+
+# 时段常量取自**根级零依赖叶子** clock（与本模块已 import 的 fstore 同级），
+# 不引入主 config —— 模块隔离是刻意设计（见模块 docstring）。clock 只依赖
+# 标准库，不会把主工程的配置/依赖带进来。
+from clock import (AFTER_CLOSE_BUFFER_MINUTES,
+                  LHB_PUBLISH_TIME)  # noqa: F401 (LHB_PUBLISH_TIME 为转出：ledger 用)
+
+# 收盘确认时刻（15:00 + 收盘缓冲）；此前 seatdata/ledger/__init__ 三处各写
+# 死 dt.time(15, 5) / dt.time(19, 30)——改配置不跟随，守卫口径事实上分叉。
+AFTER_CLOSE_TIME = (15, AFTER_CLOSE_BUFFER_MINUTES)
 
 # ---------- 席位注册表 ----------
 # use_seat(key) 在进程内切换活跃席位（重绑下方全部席位相关常量；日K缓存
@@ -38,11 +49,57 @@ SEATS = {
 _ACTIVE_KEY = "ziyang"
 
 
+def _bind_paths() -> None:
+    """按「输出根 + 当前席位」重绑全部落盘路径（单一实现，席位切换与
+    --out 下发共用，避免两处各绑一半导致路径分叉）。
+
+    跨席位/跨子模块的共享落盘根（research/ fusion/ archive/ 等）也在这里
+    绑定——它们不随席位变化，但**必须**随 --out 变化，否则紫阳的画像/军团/
+    融合产物仍写进默认目录（复审 B-4：--out 分叉成两棵树）。
+    """
+    global DATA_DIR, SEAT_TRADES_CSV, PROFILE_JSON, LEDGER_CSV, REPORT_TXT
+    global BARS_CACHE_PKL, PROFILE_HISTORY_CSV, ABSTAIN_HIST_FILE
+    global RESEARCH_DIR, FUSION_DIR, FUSION_PARTNER_DIR, ZIYANG_DIR, DEEP4_DIR
+    global KAIYUAN_TRADES_CSV, ARCHIVE_DIR
+    d = os.path.join(_OUT_ROOT, "research", SEATS[_ACTIVE_KEY]["dir"])
+    DATA_DIR = d
+    SEAT_TRADES_CSV = os.path.join(d, "seat_trades.csv")
+    PROFILE_JSON = os.path.join(d, "profile.json")
+    LEDGER_CSV = os.path.join(d, "prediction_ledger.csv")
+    REPORT_TXT = os.path.join(d, "report_latest.txt")
+    PROFILE_HISTORY_CSV = os.path.join(d, "profile_history.csv")
+    ABSTAIN_HIST_FILE = os.path.join(d, "top1_history.json")
+    # 共享根（不随席位切换）
+    RESEARCH_DIR = os.path.join(_OUT_ROOT, "research")
+    # 复审#13：市场级日K缓存必须席位无关——此前绑在席位 DATA_DIR 下，
+    # use_seat("kyxadj") 后全市场日K重拉、更新件也不被默认席位复用。
+    # 旧位置（research/ziyang/bars_cache.pkl）由 load_bars_cache 一次性接管。
+    BARS_CACHE_PKL = os.path.join(RESEARCH_DIR, "bars_cache.pkl")
+    FUSION_DIR = os.path.join(RESEARCH_DIR, "fusion")
+    FUSION_PARTNER_DIR = os.path.join(FUSION_DIR, "partner_trades")
+    ZIYANG_DIR = os.path.join(RESEARCH_DIR, "ziyang")   # 紫阳专属研究目录
+    DEEP4_DIR = os.path.join(ZIYANG_DIR, "deep4")
+    KAIYUAN_TRADES_CSV = os.path.join(RESEARCH_DIR, "kaiyuan", "seat_trades.csv")
+    ARCHIVE_DIR = os.path.join(_OUT_ROOT, "archive")    # 信号日名单/周期序列来源
+
+    # 子模块导入期路径常量随席位/--out 重绑（复审#7）：scorer/seatdata/poolmodel
+    # 在各自 import 时按当时的 DATA_DIR 算定模型/快照/日历/THS 池路径；若它们
+    # 先于本函数被导入（研究脚本/测试/主流程提前 import），不重绑就会读写旧输出
+    # 树。只重绑**已导入**的子模块（sys.modules 判定）——不在此强制 import，
+    # 避免循环依赖，也避免把未用到的子模块拖进进程。未导入者其 import 时自然会
+    # 读到已更新的 DATA_DIR，无需在此处理。
+    for _sub in ("scorer", "seatdata", "poolmodel"):
+        _mod = sys.modules.get(f"{__package__}.{_sub}")
+        if _mod is not None:
+            _rebind = getattr(_mod, "_rebind_paths", None)
+            if _rebind is not None:
+                _rebind()
+
+
 def use_seat(key: str) -> None:
     """进程内切换活跃席位（重绑模块级常量；import 方式为 `from . import config as C`
     的调用方在运行时读取，切换即生效）。"""
     global _ACTIVE_KEY, SEAT_CODE, SEAT_NAME, SEAT_SHORT, PROFILE_SINCE
-    global DATA_DIR, SEAT_TRADES_CSV, PROFILE_JSON, LEDGER_CSV, REPORT_TXT
     if key not in SEATS:
         raise KeyError(f"未注册席位 {key}（可用：{sorted(SEATS)}）")
     s = SEATS[key]
@@ -51,11 +108,7 @@ def use_seat(key: str) -> None:
     SEAT_NAME = s["name"]
     SEAT_SHORT = s["short"]
     PROFILE_SINCE = s["since"]
-    DATA_DIR = os.path.join(ROOT, "out", "research", s["dir"])
-    SEAT_TRADES_CSV = os.path.join(DATA_DIR, "seat_trades.csv")
-    PROFILE_JSON = os.path.join(DATA_DIR, "profile.json")
-    LEDGER_CSV = os.path.join(DATA_DIR, "prediction_ledger.csv")
-    REPORT_TXT = os.path.join(DATA_DIR, "report_latest.txt")
+    _bind_paths()
 
 
 # ---------- 席位身份（默认=紫阳东路；use_seat 切换） ----------
@@ -66,19 +119,63 @@ SEAT_SHORT = "紫阳东路"
 # 画像挖掘窗口：只统计该日起的席位行为（活跃期口径，各席位起点见 SEATS 注释）。
 PROFILE_SINCE = "2026-01-01"
 
-# ---------- 数据与输出路径（相对仓库根，独立于主流程 out/cache） ----------
+# ---------- 数据与输出路径（随 --out 统一下发，独立于主流程 out/cache） ----------
+# ROOT = 仓库根（保留供外部引用；**不再用于任何落盘路径**——2026-12-02 复审
+# B-4/B-11 后，全部落盘路径都从 _OUT_ROOT 派生，见 _bind_paths）
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.path.join(ROOT, "out", "research", "ziyang")
+# 输出根：默认 <CWD>/out；主流程用 --out 指定时由 set_out_dir 下发。
+# **相对路径按 CWD 解析**（2026-12-02 复审 B-11）：此前按 ROOT 解析，与主工程
+# （CWD 基准）分叉——`--out out2` 时主流程落 CWD/out2、紫阳落 ROOT/out2，两棵树
+# 互相看不见。改为同一基准后，相对 --out 在两侧指向同一处。
+_OUT_ROOT = os.path.abspath("out")
+DATA_DIR = os.path.join(_OUT_ROOT, "research", "ziyang")
 SEAT_TRADES_CSV = os.path.join(DATA_DIR, "seat_trades.csv")       # 席位明细（全量幂等覆盖）
-BARS_CACHE_PKL = os.path.join(DATA_DIR, "bars_cache.pkl")         # 个股增强日K缓存（市场级，跨席位共享）
 PROFILE_JSON = os.path.join(DATA_DIR, "profile.json")             # 交易画像
 PROFILE_HISTORY_CSV = os.path.join(DATA_DIR, "profile_history.csv")  # 画像每日快照（迭代细描轨迹）
 LEDGER_CSV = os.path.join(DATA_DIR, "prediction_ledger.csv")      # 预判台账
 REPORT_TXT = os.path.join(DATA_DIR, "report_latest.txt")          # 文本报告
 
+# 共享落盘根（跨席位/跨子模块；随 --out 一起重绑，定义见 _bind_paths）
+RESEARCH_DIR = os.path.join(_OUT_ROOT, "research")
+BARS_CACHE_PKL = os.path.join(RESEARCH_DIR, "bars_cache.pkl")   # 个股增强日K缓存（市场级，席位无关，复审#13）
+FUSION_DIR = os.path.join(RESEARCH_DIR, "fusion")
+FUSION_PARTNER_DIR = os.path.join(FUSION_DIR, "partner_trades")
+ZIYANG_DIR = os.path.join(RESEARCH_DIR, "ziyang")   # 紫阳专属研究目录
+DEEP4_DIR = os.path.join(ZIYANG_DIR, "deep4")
+KAIYUAN_TRADES_CSV = os.path.join(RESEARCH_DIR, "kaiyuan", "seat_trades.csv")
+ARCHIVE_DIR = os.path.join(_OUT_ROOT, "archive")    # 信号日名单/周期序列来源
+
+
+def set_out_dir(out_dir: str) -> None:
+    """随主流程 --out 重算输出根（**相对路径按 CWD 解析**，与主工程同基准）。
+
+    ziyang 刻意不 import 主 config，但输出目录必须与主流程一致——否则用
+    --out D:\\foo 运行时，紫阳的台账/画像仍写进默认目录，两棵树互相看不见。
+
+    相对路径基准（复审 B-11）：主工程把 --out 当 CWD 相对路径处理，此前 ziyang
+    按仓库根解析 → `--out out2` 两侧落到不同目录。统一为 CWD 基准。
+    """
+    global _OUT_ROOT
+    _OUT_ROOT = os.path.abspath(out_dir)
+    _bind_paths()
+
+
+# 导入即绑定一次：保证模块级常量与 _bind_paths 的实现同源（新增共享根
+# 常量不会因漏改初始化而分叉）。
+_bind_paths()
+
+
 # ---------- 主板口径（与主工程 config.MAIN_BOARD_PREFIXES 同口径，此处自带一份） ----------
 MAIN_BOARD_PREFIXES = ("600", "601", "603", "605", "000", "001", "002", "003")
+# 涨停判定阈值（百分数口径）。**两个语义、两个常量**——不是同一概念的漂移：
+#   LIMIT_UP_APPROX=9.8  连板/涨停判定（龙虎榜涨跌幅口径）：「今天是不是涨停」
+#   ZT_GENE_APPROX =9.5  股性基因计数（近 60 日涨停基因次数）：「像不像涨停的
+#                       那些日子」，口径刻意放宽以多计近似板日
+# 主工程用 config.LIMIT_UP_APPROX = 9.5%（小数口径）。ziyang 自带一份是**刻意的
+# 模块隔离**（不 import 主 config），差异已在此注明；模块内部同一语义只允许
+# 有这一个常量（此前 screen/scorer 各写死 9.5 字面量，与本处 9.8 并存）。
 LIMIT_UP_APPROX = 9.8          # 主板涨停判定（龙虎榜涨跌幅口径，百分数）
+ZT_GENE_APPROX = 9.5           # 股性口径：近 60 日涨停基因计数阈值（百分数）
 # ST/退市整理股剔除在 screen.build_universe 内按名称过滤（与主工程 EXCLUDE_ST 同义）
 
 # ---------- 点火事件定义（画像挖掘用） ----------

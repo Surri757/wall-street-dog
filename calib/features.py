@@ -5,9 +5,34 @@ from __future__ import annotations
 import datetime as dt
 import re
 
+import config
 from calib.forward import MAIN_METRIC, MIN_INFER_DAYS
 from calib.stats import bh_fdr, cluster_diff, two_sided_p
 from termstyle import weekday_cn
+
+
+def _p_df(days) -> int | None:
+    """p 值的自由度（配对日−1）——按 config.CALIB_PVALUE_DF 开关决定。
+
+    False（**默认**）：不传 df → two_sided_p 走正态近似，与旧版逐位一致，
+    既有 ★ 数量与判读结论不变（这是有意保留的旧口径，不是漏改）。
+    True：与 auction 同口径（Student-t）。簇数少时正态近似偏乐观——
+    df=22 时 p 低估约 12~37%，df=7 时低估 30~67%；q<0.10 的过线门下
+    t=1.6449/1.7171 会被误打 ★。切换会改变判读结论，务必重跑复核。
+
+    2026-12-02 复审 B-7：此前 `from config import CALIB_PVALUE_DF` 把开关
+    **定格在导入时刻** → 运行时改 `config.CALIB_PVALUE_DF = True` 对本函数
+    **无效**（实测 `_p_df(10)` 仍返回 None）。而文档口径写的是「改
+    config.py 的 CALIB_PVALUE_DF = True 后重跑」——**开关位置无效**。
+    改为 `import config` + 运行时读 `config.CALIB_PVALUE_DF`，使「改 config
+    即生效」成立。默认值仍保持 False（保留旧口径是有意为之，本条只解决
+    「开关位置无效」）。
+    """
+    if not config.CALIB_PVALUE_DF:
+        return None
+    if days is None or days < config.CALIB_PVALUE_DF_MIN_DAYS:
+        return None
+    return int(days) - 1
 
 
 def _note_val(note: str, pattern: str):
@@ -133,7 +158,8 @@ def analyze_dims(rows: list[dict], min_n: int = 5) -> str:
                      # 两者可以异号（表里出现 Δ>0 而 t<0）
                      "delta": d["diff"] if d["diff"] is not None else mi - mo,
                      "t": d["t"], "days": d["days"],
-                     "p": two_sided_p(d["t"]), "promo": pi})
+                     "p": two_sided_p(d["t"], df=_p_df(d["days"])),
+                     "promo": pi})
     if not recs:
         return (f"【维度区分度分析】可成交子样本不足（每组需 ≥{min_n} 条），"
                 f"暂无可判读的维度。")
@@ -171,5 +197,9 @@ def analyze_dims(rows: list[dict], min_n: int = 5) -> str:
                  f"(配对日不足) = q<0.10 但配对日<{MIN_INFER_DAYS}，不判读。"
                  f"零校正时 @0.05 下 P(≥1 假阳性)=1−0.95^{len(recs)}≈"
                  f"{1 - 0.95 ** len(recs):.0%}）")
-    lines.append("（p 值为正态近似，簇数<30 时偏乐观；[参考]晋级 是信息口径，买不到）")
+    p_note = ("（p 值为正态近似，簇数<30 时偏乐观；[参考]晋级 是信息口径，买不到）"
+              if not config.CALIB_PVALUE_DF else
+              "（p 值为 Student-t（df=配对日−1），与竞价采集同口径；"
+              "[参考]晋级 是信息口径，买不到）")
+    lines.append(p_note)
     return "\n".join(lines)

@@ -28,9 +28,11 @@ import datetime as dt
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import clock
 import fstore
 import pandas as pd
 
+from syncmsg import SyncMsg
 from trade_rules import limit_price
 
 from . import config as C
@@ -73,11 +75,27 @@ def _signal_rows(signal_date: dt.date) -> pd.DataFrame:
     return df
 
 
+def _shard_has_rows(path: str) -> bool:
+    """分片是否至少有一行数据（只有表头的空分片 = 未采集）。
+
+    2026-12-01：collect 在「全票跳过」时曾落一个只有表头的空分片，而
+    _collected_days 只看文件名是否存在 → 该执行日被判「已采集」→ 上游分时
+    窗口滑过该日后 daily_sync 直接跳过 → **该执行日分时原料永久丢失**。
+    """
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            f.readline()                       # 表头
+            return bool(f.readline().strip())
+    except OSError:
+        return False
+
+
 def _collected_days() -> set[str]:
     """已落盘的执行日（分片文件名即键；分片只在整天成功后写入，存在即完整）。
 
     只认 `YYYY-MM-DD.csv` 精确形态：fstore 的 `*.tmp.csv` 中途残留若被当成
-    执行日，该日就永不重采。
+    执行日，该日就永不重采。另：**只有表头的空分片不算已采集**（见
+    _shard_has_rows）——否则空分片会让该执行日被永久跳过。
     """
     if not os.path.isdir(C.LEDGER_DIR):
         return set()
@@ -86,9 +104,12 @@ def _collected_days() -> set[str]:
         if not n.endswith(".csv"):
             continue
         try:
-            out.add(f"{dt.datetime.strptime(n[:-4], '%Y-%m-%d').date():%Y-%m-%d}")
+            day = f"{dt.datetime.strptime(n[:-4], '%Y-%m-%d').date():%Y-%m-%d}"
         except ValueError:
             continue
+        if not _shard_has_rows(os.path.join(C.LEDGER_DIR, n)):
+            continue
+        out.add(day)
     return out
 
 
@@ -211,6 +232,15 @@ def collect(exec_date: dt.date, signal_date: dt.date, rows=None,
         return {"error": (f"{failed} 只请求失败 / {truncated} 只分时截断，"
                           f"执行日 {exec_date} 不落盘（保留期内下次自动重试）"),
                 "failed": failed, "truncated": truncated, "rows": len(new)}
+    if not new:
+        # 整天零行不是成功：上游对该代码无分时（停牌/退市/窗口滑出）时 failed 与
+        # truncated 都是 0，此前会落一个只有表头的空分片 → _collected_days 只看
+        # 文件名是否存在 → 该执行日被判「已采集」→ 腾讯分时窗口滑过该日后
+        # daily_sync 直接跳过 → **该执行日分时原料永久丢失**（2026-12-01 修复）。
+        return {"error": (f"全部 {len(codes)} 只上游无分时（停牌/退市/窗口外），"
+                          f"执行日 {exec_date} 不落盘（保留期内下次自动重试）"),
+                "failed": failed, "truncated": truncated, "rows": 0,
+                "codes": len(codes), "skipped": len(codes)}
     fstore.write_csv(_day_path(exec_date), list(C.COLS), new)
     if minute:
         fstore.write_pkl(os.path.join(C.MINUTE_DIR, f"{exec_date:%Y%m%d}.pkl"), minute)
@@ -231,12 +261,17 @@ def daily_sync(trade_date: dt.date | None = None, calendar: list | None = None,
 
     cal = calendar if calendar is not None else trade_calendar()
     if not cal:
-        return "竞价采集跳过（交易日历不可用，无法确定信号日）"
+        # 空日历＝未采集完成（结构化失败，复审#5）：此前普通 str 被 pipeline
+        # 记成 ok:true，报告分不清「正常跳过」与「日历不可用导致没采」
+        return SyncMsg("竞价采集跳过（交易日历不可用，无法确定信号日）",
+                       ok=False, error="交易日历不可用，无法确定信号日")
     anchor = resolve_trade_date(None, calendar=cal)
     trade_date = trade_date or anchor
     if trade_date != anchor:
         return f"竞价采集跳过（{trade_date} 非最新已收盘交易日）"
-    now = now or dt.datetime.now()
+    # 收盘缓冲判定走**北京时间**（clock.now_cn）：此前用宿主机本地钟，
+    # 非北京时区（如 UTC 服务器）时整体平移 8 小时。
+    now = now or clock.now_cn()
     if (trade_date == now.date()
             and now.time() < dt.time(15, AFTER_CLOSE_BUFFER_MINUTES)):
         return "竞价采集跳过（盘中，收盘后运行）"
@@ -259,7 +294,10 @@ def daily_sync(trade_date: dt.date | None = None, calendar: list | None = None,
             continue
         msgs.append(f"{d:%m-%d} {res['rows']}行")
     if stuck:
-        return "竞价采集⚠ " + "｜".join(stuck) + "｜" + ("；".join(msgs) or "无新增")
+        # 结构化失败状态（复审#5）：采集失败此前只是普通字符串，被 pipeline
+        # 记成 ok:true —— 报告失败提示不出现，用户分不清「成功但无数据」与「失败」
+        return SyncMsg("竞价采集⚠ " + "｜".join(stuck) + "｜" + ("；".join(msgs) or "无新增"),
+                       ok=False, error="；".join(stuck))
     if not msgs:
         return f"竞价采集：保留期内无待采执行日（台账 {len(done)} 个执行日）"
     return f"竞价采集：{'｜'.join(msgs)}｜台账 out/research/auction/ledger/"

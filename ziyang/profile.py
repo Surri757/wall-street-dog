@@ -213,7 +213,7 @@ def _regime_profile(st: pd.DataFrame) -> dict:
     daily_n = buys.groupby("交易日期").size()
 
     stage, stage_window = {}, ""
-    cs_path = os.path.join(C.ROOT, "out", "archive", "cycle_series.csv")
+    cs_path = os.path.join(C.ARCHIVE_DIR, "cycle_series.csv")
     if os.path.exists(cs_path):
         try:
             cs = pd.read_csv(cs_path)
@@ -478,8 +478,10 @@ def build_profile(seat_trades: pd.DataFrame, bars_cache: dict,
 
     # deep_refs：静态深挖产物指针（按席位指向各自的 deep/ 目录；重跑 mine_seat
     # 前可能尚未生成，渲染层判空跳过）。紫阳的联动采样摘要与网络情报要点
-    # 已固化于 ziyang/RESEARCH.md 3.8 节，此处只留路径指针
-    _deep_dir = os.path.join("out", "research", os.path.basename(C.DATA_DIR), "deep")
+    # 已固化于 ziyang/RESEARCH.md 3.8 节，此处只留路径指针。
+    # 复审 B-4/B-11：此前是**相对路径** "out/research/<席位>/deep"（按 CWD
+    # 解析），既不随 --out 走、也不随席位目录绑定 → 改为 config 绝对路径。
+    _deep_dir = os.path.join(C.DATA_DIR, "deep")
     deep_refs = {
         "allies": {"source": os.path.join(_deep_dir, "ally_seats.json"),
                    "refreshable": False},

@@ -16,7 +16,33 @@ from bars import acquire_bars, approx_lianban
 from data_source import fetch_board_closes, fetch_stock_concepts
 from second_board import detect_second_board
 
-_BOARD_KLINE_LOCK = threading.Lock()   # _board_kline check-then-fetch 防重拉
+_BOARD_KLINE_LOCK = threading.Lock()   # kmap / 键控锁表的写保护（极短，不含网络）
+_BOARD_KLINE_LOCKS: dict = {}           # bk → 该板块的取数锁（同板块只拉一次）
+
+
+def _board_kline(context: dict, bk: str) -> None:
+    """板块日K取数：同板块只拉一次，但**网络请求不在全局锁内**。
+
+    此前用一个全局锁把 fetch 包在里面 → 8 只 2 板股分属 8 个板块时并发度
+    1.00（实测墙钟 2.41s ≈ 串行下界 2.40s；网络移到锁外为 0.01s）。每板块一次
+    东财请求，最坏 timeout=6s × 3 重试 + 2s 间隔 ≈ 22s，一晚 10~30 只 2 板股
+    直接串行加在报告链路上。同函数的 fetch_stock_concepts 一直在锁外——作者只
+    防了 check-then-fetch 的重复，没意识到锁的粒度。
+
+    现在：per-bk 键控锁（同 bk 仍只拉一次——原锁的本来目的保留），不同 bk 并行。
+    """
+    kmap = context.setdefault("_board_kline", {})
+    if bk in kmap:
+        return
+    with _BOARD_KLINE_LOCK:
+        lk = _BOARD_KLINE_LOCKS.get(bk)
+        if lk is None:
+            lk = threading.Lock()
+            _BOARD_KLINE_LOCKS[bk] = lk
+    with lk:                                # 同 bk 串行（防重复拉），不同 bk 并行
+        if bk in kmap:                     # 等锁期间别的线程已拉好
+            return
+        kmap[bk] = fetch_board_closes(bk)  # 网络请求在 per-bk 锁内、全局锁外
 
 
 def _init_result(cand: dict) -> dict:
@@ -80,10 +106,7 @@ def _attach_concepts(code: str, result: dict, ex: dict, context: dict | None) ->
     bk = str(boards[best].get("bk") or "")
     if bk:
         # 双检锁：多只 2 板股同板块时并发 miss 会各拉一次（check-then-fetch）
-        kmap = context.setdefault("_board_kline", {})
-        with _BOARD_KLINE_LOCK:
-            if bk not in kmap:
-                kmap[bk] = fetch_board_closes(bk)
+        _board_kline(context, bk)
 
 
 def _analyze_one(cand: dict, trade_date, extras: dict[str, dict],

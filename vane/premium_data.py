@@ -45,15 +45,51 @@ from trade_rules import LIMIT_EPS, limit_down_price, limit_price
 
 from . import config as VC
 
-ROOT = Path(__file__).resolve().parent.parent
-PREMIUM_DIR = ROOT / "out" / "research" / "vane" / "premium11"
-UNIVERSE_DIR = PREMIUM_DIR / "universe"
-MINUTE_DIR = PREMIUM_DIR / "minute"
-LABELS_CSV = PREMIUM_DIR / "labels.csv"
-AUDIT_JSON = PREMIUM_DIR / "data_audit.json"
-AUDIT_LOG = PREMIUM_DIR / "data_audit.log"
-SHADOW_JSON = PREMIUM_DIR / "shadow_daily.json"
-LEDGER_JSON = PREMIUM_DIR / "forward_ledger.json"
+ROOT = Path(__file__).resolve().parent.parent   # 仓库根（保留供外部引用；不再用于落盘路径）
+
+
+# ── 落盘路径（**运行时**取 vane.config，--out 变更即时生效） ───────────
+# 复审 B-4：此前是模块级常量 + 硬编码 <ROOT>/out/research/vane/premium11，
+# 与走 VC.PREMIUM_MODEL_JSON 的**模型工件**分家——--out D:\foo 时模型写新树、
+# 训练数据写旧树，数据与模型对不上号。改为统一从 VC.PREMIUM_DIR 派生。
+def premium_dir() -> Path:
+    """premium11 根目录（= VC.PREMIUM_DIR，随 --out 重算）。"""
+    return Path(VC.PREMIUM_DIR)
+
+
+def universe_dir() -> Path:
+    """候选宇宙缓存目录（<premium>/universe）。"""
+    return premium_dir() / "universe"
+
+
+def minute_dir() -> Path:
+    """分时原料目录（<premium>/minute）。"""
+    return premium_dir() / "minute"
+
+
+def labels_csv() -> Path:
+    """标签表路径（<premium>/labels.csv）。"""
+    return premium_dir() / "labels.csv"
+
+
+def audit_json() -> Path:
+    """数据审计报告（<premium>/data_audit.json）。"""
+    return premium_dir() / "data_audit.json"
+
+
+def audit_log() -> Path:
+    """数据审计日志（<premium>/data_audit.log）。"""
+    return premium_dir() / "data_audit.log"
+
+
+def shadow_json() -> Path:
+    """影子每日结果（<premium>/shadow_daily.json）。"""
+    return premium_dir() / "shadow_daily.json"
+
+
+def ledger_json() -> Path:
+    """执行台账（<premium>/forward_ledger.json）。"""
+    return premium_dir() / "forward_ledger.json"
 
 # 训练/结果层统一臂：labels.csv 每 signal+code+layer 仅一条，避免按臂重复训练。
 UNIFIED_ARM = "U"
@@ -291,7 +327,31 @@ def detect_exit_blocked(exit_points: list, prev_close: float | None) -> dict:
 # ---------------------------------------------------------------- 宇宙快照（record_signal）
 
 def _universe_path(trade_date) -> Path:
-    return Path(UNIVERSE_DIR) / f"{_ymd(trade_date)}.json"
+    return universe_dir() / f"{_ymd(trade_date)}.json"
+
+
+def _sigmoid(x: float) -> float:
+    """logit → 概率（1/(1+e^-x)）。裁剪到 ±60 防溢出。"""
+    x = max(-60.0, min(60.0, float(x)))
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+def old_prob_of(row: dict) -> float | None:
+    """旧晋级概率：优先 old_promo_p 字段；缺省由旧模型 logit(model_score) 还原。
+
+    与 vane/premium_model._old_prob 同源（该处委托本函数）。2026-12-01 起
+    record_signal 会用它回填：生产链（vane/__init__ → premium_model.daily_shadow
+    → record_signal）传入的行**只有 model_score**（旧晋级模型的 logit），
+    从无 old_promo_p —— premium_model._train_subset 整行剔除，生产路径上
+    premium11 的 P1/P2 永远停在 insufficient_train（实测 n_rows=0，A 臂恒空）。
+    """
+    v = _f(row.get("old_promo_p"))
+    if v is not None:
+        return v
+    ms = _f(row.get("model_score"))
+    if ms is None:
+        return None
+    return _sigmoid(ms)
 
 
 def _normalize_row(row: dict) -> dict:
@@ -313,7 +373,8 @@ def _normalize_row(row: dict) -> dict:
         "model_version": row.get("model_version") or "",
         "model_score": _f(row.get("model_score")),
         "old_model_version": row.get("old_model_version") or "",
-        "old_promo_p": _f(row.get("old_promo_p")),
+        # 缺 old_promo_p 时按旧模型 logit 还原（生产链只有 model_score）
+        "old_promo_p": old_prob_of(row),
         "raw": {k: v for k, v in row.items() if k not in ("raw",)},
     }
 
@@ -377,7 +438,7 @@ def load_universe(trade_date) -> list[dict]:
 
 
 def _list_universe_snapshots() -> list[dict]:
-    udir = Path(UNIVERSE_DIR)
+    udir = universe_dir()
     if not udir.is_dir():
         return []
     out = []
@@ -391,9 +452,9 @@ def _list_universe_snapshots() -> list[dict]:
 # ---------------------------------------------------------------- 标签台账
 
 def _load_labels() -> list[dict]:
-    if not Path(LABELS_CSV).exists():
+    if not labels_csv().exists():
         return []
-    with open(LABELS_CSV, encoding="utf-8-sig", newline="") as f:
+    with open(labels_csv(), encoding="utf-8-sig", newline="") as f:
         return [{c: r.get(c, "") for c in LABEL_FIELDS} for r in csv.DictReader(f)]
 
 
@@ -401,7 +462,7 @@ def _save_labels(rows: list[dict]) -> None:
     clean = []
     for r in rows:
         clean.append({k: ("" if r.get(k) is None else r.get(k)) for k in LABEL_FIELDS})
-    fstore.write_csv(str(LABELS_CSV), LABEL_FIELDS, clean,
+    fstore.write_csv(str(labels_csv()), LABEL_FIELDS, clean,
                      quoting=csv.QUOTE_NONNUMERIC)
 
 
@@ -423,7 +484,7 @@ def load_labels(layer: str | None = None) -> list[dict]:
 
 def _read_shadow(shadow_path: str | Path | None = None) -> list[dict]:
     """读取影子日榜 shadow_daily.json；缺失/坏件返回 []（不伪造 picks）。"""
-    p = Path(shadow_path) if shadow_path else Path(SHADOW_JSON)
+    p = Path(shadow_path) if shadow_path else shadow_json()
     if not p.exists():
         return []
     data = fstore.read_json(str(p))
@@ -503,7 +564,7 @@ def sync_forward_ledger(shadow_path: str | Path | None = None,
 
     payload = {"generated_at": _now(), "n_u_rows": len(u_rows),
                "n_shadow_days": len(shadow), "records": records}
-    fstore.write_json(str(ledger_path or LEDGER_JSON), payload)
+    fstore.write_json(str(ledger_path or ledger_json()), payload)
 
     counts: dict[str, int] = {}
     for r in records:
@@ -514,7 +575,7 @@ def sync_forward_ledger(shadow_path: str | Path | None = None,
 
 def load_forward(layer: str | None = None) -> list[dict]:
     """读取配对执行层台账（forward_ledger.json）；layer ∈ minute20 / approx_open / None。"""
-    p = Path(LEDGER_JSON)
+    p = ledger_json()
     if not p.exists():
         return []
     data = fstore.read_json(str(p))
@@ -527,7 +588,7 @@ def load_forward(layer: str | None = None) -> list[dict]:
 # ---------------------------------------------------------------- 分钟原料落盘
 
 def _minute_path(day: dt.date, code: str) -> Path:
-    return Path(MINUTE_DIR) / f"{_ymd(day)}" / f"{code}.pkl"
+    return minute_dir() / f"{_ymd(day)}" / f"{code}.pkl"
 
 
 def _write_minute(day: dt.date, code: str, role: str, points: list,
@@ -582,7 +643,9 @@ def settle_minute_label(row: dict, exec_points: list | None,
         "model_score": row.get("model_score"),
         "premium_score": raw.get("premium_score", row.get("premium_score")),
         "old_model_version": row.get("old_model_version", ""),
-        "old_promo_p": row.get("old_promo_p"),
+        # 训练特征：缺 old_promo_p 时按旧模型 logit 还原（生产链只有 model_score；
+        # 缺它 → _train_subset 整行剔除 → premium11 永远 insufficient_train）
+        "old_promo_p": old_prob_of(row),
         "layer": "minute20", "entry_status": "nodata", "filled_ratio": None,
         "buy_vwap": None, "exit_status": "nodata", "sell_vwap_20m": None,
         "gross_ret": None, "net_ret": None,
@@ -723,15 +786,70 @@ def collect_due(today: dt.date | None = None,
 
     labels = _load_labels()
     by_key = {_label_key(r): r for r in labels}
+    # 统计口径（2026-12-02 复审 B-13）：
+    #   filled/unfilled/carry/pending … = **本次新填**的标签行；
+    #   settled_* = **沿用已结算**的行（同口径分桶，不覆盖重算结果）；
+    #   两者相加 == 本次处理的标签行数（records），与实际落盘行数一致。
+    # 此前已结算行只进 records/settled_kept、不进状态桶 → 统计数与落盘行数对不上。
     stats = {"signals": 0, "records": 0, "filled": 0, "unfilled": 0,
              "pending": 0, "carry": 0, "nodata": 0, "fail": 0,
-             "minute_written": 0, "proxy_rows": 0}
+             "minute_written": 0, "proxy_rows": 0, "settled_kept": 0,
+             "settled_filled": 0, "settled_unfilled": 0,
+             "settled_carry": 0, "settled_pending": 0, "promo_backfilled": 0}
+
+    def _bucket(prefix: str, row: dict) -> None:
+        """按 entry/exit 状态分桶计数（prefix 区分「本次新填」与「沿用已结算」）。
+
+        entry_status ∈ filled/unfilled/partial/nodata/fail；exit_status 的
+        carry/pending 另计（同一行可同时计入 entry 与 exit 两个桶）。
+        """
+        st = str(row.get("entry_status") or "")
+        if st:
+            key = prefix + st
+            stats[key] = stats.get(key, 0) + 1
+        xs = str(row.get("exit_status") or "")
+        if xs in ("carry", "pending"):
+            key = prefix + xs
+            stats[key] = stats.get(key, 0) + 1
 
     def _is_unresolved(r: dict | None) -> bool:
         if not r:
             return False
         return str(r.get("unresolved_flag", "0")) == "1" and r.get(
             "exit_status") in ("carry", "pending")
+
+    def _is_settled_label(r: dict | None) -> bool:
+        """已结算（exited 且非未决）：此类行**不得**被重算结果覆盖。
+
+        上游分时只保留近 5 个交易日（datasources/auction.RETENTION_DAYS=5）。
+        已结算行在若干天后重跑 collect_due 时，exit_d 会被重算成 exec_d 的下一
+        交易日 → 该日已在 5 日窗口外 → exit_points=None → exit_status=nodata、
+        net_ret=None → **覆盖掉原本已结算的 net_ret**（实测：第 1 次
+        net_ret=-0.00152/unresolved=0；第 2 次 net_ret 空/unresolved=1）。
+        后果：premium_model._clean_train 把 net_ret 非有限的行整行剔除 →
+        训练集随时间单调流失（2026-12-01 修复）。
+        """
+        if not r:
+            return False
+        return (str(r.get("exit_status") or "").strip().lower() == "exited"
+                and str(r.get("unresolved_flag") or "0").strip() != "1")
+
+    def _backfill_promo(label: dict, snap_row: dict) -> bool:
+        """已结算旧标签选择性回填缺失/非有限 old_promo_p（复审#8）。
+
+        升级前落盘的已结算行写在 old_prob_of 回填逻辑存在之前，old_promo_p
+        永久为空 → premium_model._train_subset/_row_finite 整行剔除 → 历史
+        样本永久流失（A 臂只能等全新结算日攒够门槛）。从快照还原（优先
+        old_promo_p，缺省 sigmoid(model_score)）；**只补特征**，net_ret/
+        status 等结果字段一律不动。
+        """
+        if _f(label.get("old_promo_p")) is not None:
+            return False
+        p = old_prob_of(snap_row)
+        if p is None:
+            return False
+        label["old_promo_p"] = p
+        return True
 
     for snap in snapshots:
         sig_iso = snap["signal_date"]
@@ -797,45 +915,70 @@ def collect_due(today: dt.date | None = None,
 
             # ── proxy approx_open（独立层，日 K 仅供筛选；臂不变，layer 区分）──
             if include_proxy:
+                pkey = (sig_iso, row["code"], "approx_open")
+                settled_proxy = by_key.get(pkey)
+                # 已结算 proxy 行的 old_promo_p 回填**不受今日日K成功门控**
+                # （复审#8）：与 minute20 层同口径——只要该 proxy 行已结算，
+                # 无论今日能否重算出 net_ret（日K缺失/缺开盘/请求失败），都
+                # 选择性补齐缺失的 old_promo_p。此前回填被关在 net_ret 门内，
+                # 日K取不到时升级前结算的 proxy 行永久缺特征 → 训练层整行剔除。
+                # 回填只用信号日快照 row、不依赖今日 bars，故置于 try 之外。
+                if _is_settled_label(settled_proxy):
+                    if _backfill_promo(settled_proxy, row):
+                        stats["promo_backfilled"] += 1
                 try:
                     bars = fetch_daily(row["code"], today)
                     px = approx_open_from_bars(
                         bars, exec_d.isoformat(),
                         exit_d.isoformat() if exit_d else "")
                     if px["net_ret"] is not None:
-                        proxy_row = dict(label)
-                        proxy_row.update({
-                            "layer": "approx_open",
-                            "arm": UNIFIED_ARM,
-                            "entry_status": "filled",
-                            "exit_status": "exited",
-                            "unresolved_flag": 0, "carry_flag": 0,
-                            "buy_vwap": None, "sell_vwap_20m": None,
-                            "gross_ret": px["gross_ret"],
-                            "net_ret": px["net_ret"],
-                            "exec_open": px["exec_open"],
-                            "exit_open": px["exit_open"],
-                            "complete": True,
-                            "note": "proxy open-open 仅筛选，不入 minute20 门",
-                        })
-                        by_key[(sig_iso, row["code"], "approx_open")] = proxy_row
+                        # 已结算的 proxy 行不被重算结果覆盖（口径同 minute20 层）
+                        if not _is_settled_label(settled_proxy):
+                            proxy_row = dict(label)
+                            proxy_row.update({
+                                "layer": "approx_open",
+                                "arm": UNIFIED_ARM,
+                                "entry_status": "filled",
+                                "exit_status": "exited",
+                                "unresolved_flag": 0, "carry_flag": 0,
+                                "buy_vwap": None, "sell_vwap_20m": None,
+                                "gross_ret": px["gross_ret"],
+                                "net_ret": px["net_ret"],
+                                "exec_open": px["exec_open"],
+                                "exit_open": px["exit_open"],
+                                "complete": True,
+                                "note": "proxy open-open 仅筛选，不入 minute20 门",
+                            })
+                            by_key[pkey] = proxy_row
                         stats["proxy_rows"] += 1
                 except Exception as e:                           # noqa: BLE001
                     stats["fail"] += 1
                     label["note"] += f"；proxy 日K失败：{type(e).__name__}"
 
+            # 已结算行不被重算结果覆盖（2026-12-01）：上游分时窗口滑出后重跑会
+            # 把 net_ret 覆盖成空 → premium_model._clean_train 整行剔除 → 训练集流失
+            if _is_settled_label(existing):
+                # 复审#8：升级前的已结算行缺 old_promo_p → 训练层整行剔除。
+                # 只补特征，结果字段（net_ret/status…）不动。
+                if _backfill_promo(existing, row):
+                    stats["promo_backfilled"] += 1
+                stats["records"] += 1
+                stats["settled_kept"] += 1
+                # 2026-12-02 复审 B-13：此前已结算行只加 records/settled_kept，
+                # 不进 filled/unfilled/carry/pending → **统计数与实际落盘行数对
+                # 不上**（读者按 filled+unfilled 推算行数会少算已结算那批）。
+                # 现在把「沿用已结算」按与新填**同一口径**单独分桶，两个口径
+                # 相加即等于本次处理的标签行数。
+                _bucket("settled_", existing)
+                continue
             by_key[mkey] = label
             stats["records"] += 1
-            st = label["entry_status"]
-            if st in stats:
-                stats[st] += 1
-            if label["exit_status"] == "carry":
-                stats["carry"] += 1
-            elif label["exit_status"] == "pending":
-                stats["pending"] += 1
+            _bucket("", label)
 
     _save_labels(list(by_key.values()))
     stats["status"] = "ok"
+    # 实际落盘行数（复审 B-13：统计口径与落盘一致，读者可自行对账）
+    stats["rows_written"] = len(by_key)
     return stats
 
 
@@ -847,8 +990,9 @@ def replay_real_minute(source_dir: str | None = None) -> dict:
     既有 pkl 只存执行日当日点、缺配对 T+2；本回放**不生成 minute20 净收益标签**。
     """
     import pickle
-    src = Path(source_dir) if source_dir else (
-        ROOT / "out" / "research" / "auction" / "minute")
+
+    from auction import config as AC
+    src = Path(source_dir) if source_dir else Path(AC.MINUTE_DIR)
     report = {"source_dir": str(src), "days": [], "codes": 0, "monotone_ok": 0,
               "vwap_samples": [], "note": ""}
     if not src.is_dir():
@@ -889,12 +1033,12 @@ def write_audit(report: dict) -> dict:
         "COST_TRANSFER": COST_TRANSFER, "COST_SLIPPAGE": COST_SLIPPAGE,
         "COST_ROUND_TRIP": COST_ROUND_TRIP,
     }
-    fstore.write_json(str(AUDIT_JSON), report)
+    fstore.write_json(str(audit_json()), report)
     lines = [f"[{report['audited_at']}] premium11 data audit",
              f"days={len(report['days'])} codes={report['codes']} "
              f"monotone_ok={report['monotone_ok']}",
              f"note: {report['note']}"]
     for d in report["days"]:
         lines.append(f"  {d['file']} codes={d['codes']}")
-    fstore.write_text(str(AUDIT_LOG), "\n".join(lines) + "\n")
+    fstore.write_text(str(audit_log()), "\n".join(lines) + "\n")
     return report

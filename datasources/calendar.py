@@ -19,6 +19,7 @@ import datetime as dt
 import os
 from typing import Optional
 
+import clock
 import fstore
 import pandas as pd
 
@@ -27,10 +28,18 @@ try:
 except ImportError:
     ak = None
 
+# 交易日历本地副本路径（随 --out 走；见 set_out_dir）
 CALENDAR_FILE = os.path.join("out", "trade_calendar.txt")
 
 _MEMO: Optional[list[dt.date]] = None
 _MEMO_DAY: Optional[dt.date] = None
+
+
+def set_out_dir(out_dir: str) -> None:
+    """随 --out 重算落盘路径（此前硬编码 "out"，用 --out D:\\foo 时日历副本
+    仍写进默认目录，两棵树互相看不见）。"""
+    global CALENDAR_FILE
+    CALENDAR_FILE = os.path.join(out_dir, "trade_calendar.txt")
 
 
 # ---------------------------------------------------------------- 交易日历
@@ -61,7 +70,7 @@ def trade_calendar(refresh: bool = False) -> list[dt.date]:
     refresh=True 强制重拉（长驻进程跨零点后自动按日期失效，无需手动）。
     """
     global _MEMO, _MEMO_DAY
-    today = dt.date.today()
+    today = clock.cn_today()
     if _MEMO and _MEMO_DAY == today and not refresh:
         return list(_MEMO)
     cal = _fetch()
@@ -82,21 +91,25 @@ def trade_calendar(refresh: bool = False) -> list[dt.date]:
 
 
 def resolve_trade_date(arg: Optional[str],
-                       calendar: Optional[list[dt.date]] = None) -> dt.date:
+                       calendar: Optional[list[dt.date]] = None,
+                       now: Optional[dt.datetime] = None) -> dt.date:
     """解析复盘日期：未指定时自动取最近一个已收盘交易日。
 
     calendar 可传入已拉取的交易日历，避免重复请求。
+    now 可注入（测试用）：收盘判定走**北京时间**（clock.now_cn）——此前用宿主机
+    本地钟，非北京时区（如 UTC 服务器）时整体平移 8 小时：北京时间 07:05 就
+    判「今天已收盘」，复盘到一个尚未收盘的交易日。
     """
-    today = dt.date.today()
     if arg:
         return dt.datetime.strptime(arg, "%Y%m%d").date()
 
+    now = clock.now_cn() if now is None else now
+    today = now.date()      # 注入 now 时「今天」也随之确定（测试可注入固定日期）
     cal = calendar if calendar is not None else trade_calendar()
     if cal:
         if today in cal:
-            now = dt.datetime.now().time()
             from config import AFTER_CLOSE_BUFFER_MINUTES
-            if now >= dt.time(15, AFTER_CLOSE_BUFFER_MINUTES):
+            if now.time() >= dt.time(15, AFTER_CLOSE_BUFFER_MINUTES):
                 return today
         past = [d for d in cal if d < today]
         if past:

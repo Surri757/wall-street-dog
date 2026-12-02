@@ -24,6 +24,7 @@ import argparse
 import datetime as dt
 
 import cache_store
+import outdir
 from config import DEFAULT_WORKERS, ROLLING_DAYS
 from data_source import cache_is_valid, resolve_trade_date, trade_calendar
 from report import write_report
@@ -66,7 +67,8 @@ def main():
                         help="报告也输出未入选的封板股（默认只列评分≥60 的二板候选）")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
                         help=f"拉日K并发线程数（默认 {DEFAULT_WORKERS}）")
-    parser.add_argument("--out", default="out", help="输出目录（默认 out）")
+    parser.add_argument("--out", default=None,
+                        help="输出目录（默认 out；可用环境变量 WSD_OUT_DIR 覆盖）")
     parser.add_argument("--refresh", action="store_true",
                         help="强制忽略缓存，重新拉取数据（仅对最新交易日有效）")
     parser.add_argument("--fill", action="store_true",
@@ -76,6 +78,10 @@ def main():
     parser.add_argument("--with-research", action="store_true",
                         help="报告后滚动12个月研究缓存（research_scan --update，约1-3分钟）")
     args = parser.parse_args()
+    # 输出目录统一下发（池存档/交易日历副本/vane/auction/ziyang 的落盘路径
+    # 此前各自硬编码 "out"，--out 时会分叉成两棵树）
+    out_dir = outdir.configure(args.out)
+    args.out = out_dir
 
     cal = trade_calendar()
     latest = resolve_trade_date(None, calendar=cal)          # 最新可复盘交易日
@@ -108,7 +114,7 @@ def main():
     # 挂点单一实现在 pipeline.sync_bypass_modules——历史日/盘中各自跳过，
     # 任一模块失败只打一行警告、不阻断主流程
     from pipeline import sync_bypass_modules
-    sync_bypass_modules(trade_date, calendar=cal)
+    sync_bypass_modules(trade_date, calendar=cal, out_dir=args.out)
 
     # 当日快照供「昨日信号今日跟踪」对照（历史池补录日无快照则跳过该节）
     from pipeline import load_spot
@@ -132,10 +138,10 @@ def main():
     print("口径: 仅主板收盘封板股参与二板判定；2连板+五维评分≥70入池；连板数优先涨停池。")
     print("数据仅供复盘研究，不构成投资建议。")
     from pipeline import run_calibrate_quiet
-    run_calibrate_quiet()
+    run_calibrate_quiet(args.out)
     if args.with_research:
         from pipeline import run_research_update_quiet
-        run_research_update_quiet()
+        run_research_update_quiet(args.out)
 
 
 if __name__ == "__main__":

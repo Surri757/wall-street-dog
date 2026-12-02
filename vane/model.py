@@ -330,8 +330,15 @@ def _platt_fit(p, y):
             "intercept": float(clf.intercept_[0]), "backend": "sklearn-logistic-1d"}
 
 
-def train(today: dt.date | None = None) -> dict:
-    """滚动窗全量训练（三日门触发/手动调用）。meta.ok=False=样本门不过。"""
+def train(today: dt.date | None = None,
+          preserve_trained_at: str | None = None) -> dict:
+    """滚动窗全量训练（三日门触发/手动调用）。meta.ok=False=样本门不过。
+
+    preserve_trained_at：微调场景（refit_today 的 logreg 分支）传入原
+    trained_at，本轮**不改写**它。三日门（_usable）按 trained_at 判定「距上次
+    重训几天」——每日微调若把它推到今天，三日门永远判定新鲜，**三日重训永不
+    触发**（2026-12-01 修复）。
+    """
     import fstore
     today = today or dt.date.today()
     samples, days, _miss = build_samples(today)
@@ -352,8 +359,10 @@ def train(today: dt.date | None = None) -> dict:
             "base_rate": round(100.0 * n_pos / len(samples), 1),
             "features": list(C.FEATURES),
             # trained_at 锚定 as-of 交易日（三日门按交易日算距）；墙钟另存 saved_at
-            "trained_at": f"{today:%Y-%m-%d} "
-                          f"{dt.datetime.now():%H:%M:%S}",
+            # 微调（preserve_trained_at）不改写 trained_at：三日门据此判「距上次
+            # 重训几天」，每日微调推到今天会让三日重训永不触发（2026-12-01）
+            "trained_at": preserve_trained_at or (
+                f"{today:%Y-%m-%d} {dt.datetime.now():%H:%M:%S}"),
             "saved_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             # 标准化参数随 meta 落盘：推理/续训/贡献度经 _zspace 还原训练空间
             "mu": [round(float(v), 6) for v in mu],
@@ -372,6 +381,8 @@ def train(today: dt.date | None = None) -> dict:
                 if prev.get("kind") == "xgb" and \
                         os.path.exists(C.MODEL_XGB_JSON):
                     os.replace(C.MODEL_XGB_JSON, _prev_xgb_path())
+                    # 归档件被覆盖 → 该路径的进程缓存失效（否则新旧对照用旧 booster）
+                    _BOOTER_CACHE.pop(_prev_xgb_path(), None)
                 if prev.get("kind") == "logreg" and \
                         os.path.exists(C.MODEL_LGR_JSON):
                     fstore.write_text(C.MODEL_LGR_JSON + ".prev",
@@ -429,7 +440,7 @@ def train(today: dt.date | None = None) -> dict:
 
 # ---------------------------------------------------------------- 推理
 
-_BOOTER_CACHE: dict = {}
+_BOOTER_CACHE: dict = {}      # path → (文件指纹, booster)
 
 
 def _prev_xgb_path() -> str:
@@ -443,13 +454,35 @@ def _prev_xgb_path() -> str:
     return old if (not os.path.exists(new) and os.path.exists(old)) else new
 
 
+def _booster_fingerprint(path: str):
+    """工件文件指纹（mtime_ns + size + inode）：文件被替换/重写即视为换件。
+
+    2026-12-01：缓存只按 path 键，而 model_xgb.prev.json 会被 train() 的
+    os.replace 覆盖（重训时把现役 booster 归档成 prev）——缓存里仍留着**上一代**
+    的 booster。同一进程内「先读 prev、再重训」时，新旧对照用的就是过期
+    booster 打分。
+
+    指纹带 inode：os.replace 换进来的是**另一个文件实体**（inode 不同），
+    光看 mtime+size 不够——同一时间片内两次写入的 mtime 可能相同、size 也
+    可能相同（内容等长），那就会漏判换件。
+    """
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
 def _load_booster(path: str):
     import xgboost as xgb
-    if path not in _BOOTER_CACHE:
-        b = xgb.Booster()
-        b.load_model(path)
-        _BOOTER_CACHE[path] = b
-    return _BOOTER_CACHE[path]
+    fp = _booster_fingerprint(path)
+    hit = _BOOTER_CACHE.get(path)
+    if hit is not None and hit[0] == fp:
+        return hit[1]
+    b = xgb.Booster()
+    b.load_model(path)
+    _BOOTER_CACHE[path] = (fp, b)
+    return b
 
 
 def booster_loadable(path: str) -> bool:
@@ -497,10 +530,26 @@ def _zspace(X, meta: dict) -> np.ndarray:
     2026-11-24 实证：xgb 路径训练喂的是标准化特征，推理与续训却喂原始值——
     盘上现行工件对两种输入的输出秩相关仅 0.54（fbt_min 均值 622、log_ltsz 等
     特征的分裂点在原始值下恒落一侧），「模型主排」约半数排序信息失真。
+
+    2026-12-01：缺 mu/sd（工件口径不符/损坏）此前直接 TypeError 或静默 nan，
+    调用方无法区分「缺依赖」与「口径漂移」→ 显式抛 ValueError 并带原因。
     """
-    mu = np.array(meta["mu"], dtype=float)
-    sd = np.array(meta["sd"], dtype=float)
-    return (np.asarray(X, dtype=float) - mu) / sd
+    mu, sd = meta.get("mu"), meta.get("sd")
+    if mu is None or sd is None:
+        raise ValueError("工件口径不符：meta 缺 mu/sd（标准化参数缺失，"
+                         "无法还原训练空间）——工件与当前特征集不是同一口径")
+    mu = np.asarray(mu, dtype=float)
+    sd = np.asarray(sd, dtype=float)
+    if mu.ndim != 1 or sd.ndim != 1 or mu.shape != sd.shape or mu.size == 0:
+        raise ValueError(f"工件口径不符：mu/sd 维度不一致（mu={mu.shape}, "
+                         f"sd={sd.shape}）——工件与当前特征集不是同一口径")
+    X = np.asarray(X, dtype=float)
+    if X.ndim == 1:
+        X = X.reshape(1, -1)
+    if X.ndim != 2 or X.shape[1] != mu.size:
+        raise ValueError(f"工件口径不符：特征维度 {X.shape} ≠ 训练维度 {mu.size}"
+                         "——工件与当前特征集不是同一口径")
+    return (X - mu) / sd
 
 
 def _predict_proba(meta: dict, art_path: str, X) -> np.ndarray:
@@ -711,8 +760,11 @@ def refit_today(today: dt.date | None = None) -> str:
         _BOOTER_CACHE.pop(C.MODEL_XGB_JSON, None)   # 失效进程缓存
         note = "xgb warm-start 5 棵"
     else:
-        # logreg 无 warm-start：全量重算即微调（近期半衰加权已在 train 内）
-        fresh = train(today)
+        # logreg 无 warm-start：全量重算即微调（近期半衰加权已在 train 内）。
+        # trained_at 必须**沿用旧值**：train() 默认把它写成今天，合并回来后三日门
+        # 每天都被判新鲜 → 三日重训永不触发（docstring 承诺「不动 trained_at」，
+        # 2026-12-01 修复）。
+        fresh = train(today, preserve_trained_at=meta.get("trained_at"))
         if not fresh.get("ok"):
             return f"微调失败（{fresh.get('reason')}），保留旧件"
         # train() 已写出全新 meta（coef/样本量/标准化参数）；合并回旧 meta 再盖
@@ -750,6 +802,8 @@ def retrain_diff(rows: list[dict], today: dt.date | None = None) -> dict | None:
                     else C.MODEL_LGR_JSON + ".prev")
         if not os.path.exists(prev_art):
             return None
+        # 归档件可能已被上一次重训覆盖 → 进程缓存必须失效，否则用过期 booster 打分
+        _BOOTER_CACHE.pop(prev_art, None)
         days, _ = _window_days(today, C.WINDOW)
         pools, _miss = _load_pools(days)
         view = _pool_view(days, pools)

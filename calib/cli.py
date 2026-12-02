@@ -16,6 +16,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 
 import fstore
+import outdir
 import pandas as pd
 
 from termstyle import weekday_cn
@@ -27,24 +28,30 @@ from calib.ledger_health import ledger_section
 from calib.sections import (_source_of, oos_section, source_section, summarize)
 
 
-def _safe_write_forward(path: str, rows: list[dict], fwd_df, failed_keys: set) -> bool:
+def _safe_write_forward(path: str, rows: list[dict], fwd_df, failed_keys: set,
+                        carry_keys: set | None = None) -> bool:
     """防覆写落盘 _forward.csv；返回是否写入。
 
     两层保护：
-    1. 旧行保底回写——failed_keys 里的 (code, date) 若在旧文件中有行（stale 缺列
-       或本次网络失败），把旧行原样拼回去：旧值可能不完整，但**存在**才能下次重试，
-       消失即永久丢失（旧行既是 stale 又重拉失败是此前唯一漏数路径）。
+    1. 旧行保底回写——carry_keys（默认 = failed_keys）里的 (code, date) 若在旧
+       文件中有行（stale 缺列 / 本次网络失败 / **本次 nodata**），把旧行原样
+       拼回去：旧值可能不完整，但**存在**才能下次重试，消失即永久丢失。
+       2026-12-01：nodata（信号日刚过、次日还没到）此前既不写回也不进
+       failed_keys → 该行在每次重跑中被**静默删除**——「旧行保底回写」护栏
+       （自称防最高风险的数据丢失路径）恰好漏掉这一类。
     2. 总量下限——新表行数 < 旧表一半且旧表 >20 行时，判定装载异常（如 signals
        glob 失配），拒绝覆盖，旧文件原样保留。
     """
+    keys = set(failed_keys or ()) | set(carry_keys or ())
     carry = []
-    if fwd_df is not None and not fwd_df.empty and failed_keys:
+    if fwd_df is not None and not fwd_df.empty and keys:
         for _, r in fwd_df.iterrows():
             k = (str(r.get("code", "")).zfill(6), str(r.get("date", ""))[:10])
-            if k in failed_keys:
+            if k in keys:
                 carry.append({c: r.get(c) for c in fwd_df.columns})
     if carry:
-        print(f"  [保护] {len(carry)} 行本次重拉失败，回写旧值待下次重试（不丢历史）")
+        print(f"  [保护] {len(carry)} 行本次未能重取（失败/nodata），"
+              f"回写旧值待下次重试（不丢历史）")
     out = pd.DataFrame(rows + carry)
     old_n = 0 if (fwd_df is None or fwd_df.empty) else len(fwd_df)
     if old_n > 20 and len(out) < old_n * 0.5:
@@ -61,9 +68,11 @@ def _safe_write_forward(path: str, rows: list[dict], fwd_df, failed_keys: set) -
 
 def main():
     ap = argparse.ArgumentParser(description="二板定龙头评分回测校准")
-    ap.add_argument("--out", default="out", help="输出目录（默认 out）")
+    ap.add_argument("--out", default=None,
+                    help="输出目录（默认 out；可用环境变量 WSD_OUT_DIR 覆盖）")
     ap.add_argument("--refresh", action="store_true", help="前向数据全部重拉")
     args = ap.parse_args()
+    args.out = outdir.configure(args.out)
 
     df = load_signals(args.out)
     if df.empty:
@@ -85,6 +94,7 @@ def main():
 
     rows, pending, failed, skipped = [], 0, 0, 0
     failed_keys: set = set()
+    carry_keys: set = set()      # nodata（尚无后续交易日）→ 旧行必须原样回写
     # 解析串行、网络预取并行：每日新增 pending 约 10-25 条曾串行白等 5-30s。
     # fetch_close_range 自带 _RANGE_LOCK 线程安全（research_scan 同款先例）；
     # cache 命中行在线程里即时返回，不产生额外网络。
@@ -125,15 +135,20 @@ def main():
                          "source": _source_of(r), **m})
         elif status == "nodata":
             pending += 1
+            # 信号日之后尚无交易日 → 本次取不到值，但**旧行必须原样回写**：
+            # 此前只 pending += 1，既不写回也不进 failed_keys → 该行在每次重跑中
+            # 被静默删除（_forward.csv 是 calib 全部下游统计的唯一输入；
+            # 2026-12-01 修复）。
+            carry_keys.add((code, f"{d:%Y-%m-%d}"))
         else:
             failed += 1
             failed_keys.add((code, f"{d:%Y-%m-%d}"))
 
     if rows:
-        # 全量覆写（带防覆写保护）：失败旧行由 _safe_write_forward 回写保底。
+        # 全量覆写（带防覆写保护）：失败/未取到的旧行由 _safe_write_forward 回写保底。
         if failed:
             print(f"  ⚠ {failed} 条前向行情拉取失败，受保护回写待下次重试")
-        _safe_write_forward(fwd_path, rows, fwd_df, failed_keys)
+        _safe_write_forward(fwd_path, rows, fwd_df, failed_keys, carry_keys)
 
     print(f"信号样本(含未过线): {len(df)} 条；已实现前向数据: {len(rows)} 条；"
           f"待信号日后市: {pending} 条；行情拉取失败(下次自动重试): {failed} 条"

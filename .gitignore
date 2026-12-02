@@ -13,6 +13,21 @@ venv/
 out/
 out_dbg/
 *.log
+# fstore 的原子写先落临时文件再 os.replace 发布；进程被杀会留下半成品。
+# 2026-12-02（复审 B-10）：临时名已改为「<目标>.<pid>.<hex>.tmp.<扩展名>」
+# （pid + 随机 hex 保证并发写者互不冲突；扩展名仍在最后，写方按扩展名选
+# 格式的契约不变）。旧规则只覆盖 *.tmp.json，漏掉 .tmp.pkl/.tmp.csv/.tmp.txt。
+# 新规则 *.tmp.* 覆盖全部形态；*.tmp.json 保留（兼容旧产物）。
+*.tmp.*
+*.tmp.json
+
+# ---------- 数据库 / 行式数据（ad-hoc 导出与将来换存储时的兜底） ----------
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.jsonl
 
 # ---------- 本地工具与会话状态 ----------
 .zcode/

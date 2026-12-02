@@ -3,17 +3,38 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
+import re
 import time
 from typing import Optional
 
 import pandas as pd
 
 import cache_store
-from .http import EM_HEADERS, EM_SPOT_HOSTS, EM_SPOT_PATH, _http_get_json
+import clock
+from .http import (EM_SPOT_HOSTS, EM_SPOT_PATH, _http_get_json,
+                   _http_get_text)
 
 # 快照完整性容忍：实得行数比 total 少超过这个数即判残缺（一页 80/100/1000 行，
 # 丢一页必超）。≤ 它视为拉取途中的上市/退市漂移：可用但不落缓存。
 SPOT_ROW_SLACK = 10
+
+# 新浪快照端点（2026-12-01 起**本地自带**，不再依赖 akshare 私有模块）：
+# akshare.utils.demjson 在 1.20.16 已被移除 → 此前新浪这一级降级永远直接
+# 抛「新浪快照依赖不可用」，两级降级链实际只剩东财一级；东财不可达时
+# fetch_spot 返回 None → pipeline 抛「快照获取失败」，整日复盘中止。
+# URL/参数取自新浪公开的 Market_Center 接口（与 akshare 此前用的同一组）。
+# 2026-12-02：**改 https**。此前是明文 http——该源是快照的二级降级，产物
+# 直接驱动候选池与五维评分（pipeline.candidates_from_spot → analyzer →
+# second_board），中间人可注入任意快照行（代码/名称/价格/昨收）改写候选池、
+# 连板数与评分结果，且报文无完整性校验。主链其余源（东财/腾讯）全部 https。
+SINA_COUNT_URL = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/"
+                  "json_v2.php/Market_Center.getHQNodeStockCount?node=hs_a")
+SINA_LIST_URL = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/"
+                 "json_v2.php/Market_Center.getHQNodeData")
+SINA_LIST_PAYLOAD = {"num": "80", "sort": "symbol", "asc": "1", "node": "hs_a",
+                     "symbol": "", "_s_r_a": "page"}
+SINA_PAGE_SIZE = 80
 
 
 # ---------------------------------------------------------------- 快照（归类核心）
@@ -107,29 +128,51 @@ def _spot_em_direct() -> pd.DataFrame:
     return df
 
 
-def _spot_sina() -> pd.DataFrame:
-    """新浪快照（自解析：保留换手率 turnoverratio，akshare 原版会裁剪该字段）。"""
-    try:
-        import requests as _requests
-        from akshare.utils import demjson as _demjson
-        from akshare.stock.cons import (zh_sina_a_stock_count_url,
-                                        zh_sina_a_stock_payload,
-                                        zh_sina_a_stock_url)
-    except Exception as e:
-        raise RuntimeError(f"新浪快照依赖不可用: {e}")
+def _sina_decode(text: str) -> list:
+    """新浪快照响应解码：标准 JSON 优先，容错剥离 JS 包装与尾随逗号。
 
-    count_text = _requests.get(zh_sina_a_stock_count_url, timeout=8,
-                               headers=EM_HEADERS).text
+    不依赖 akshare.utils.demjson（私有 API，1.20.16 已移除 → 新浪降级级
+    永久失效）。新浪 getHQNodeData 返回的是标准 JSON 数组；偶发带上
+    `var hq_str_xxx=[...]` 包装或尾随逗号，这里一并容错。
+    """
+    t = (text or "").strip()
+    if not t:
+        return []
+    try:
+        data = json.loads(t)
+        return data if isinstance(data, list) else []
+    except ValueError:
+        pass
+    i, j = t.find("["), t.rfind("]")
+    if i >= 0 and j > i:
+        seg = t[i:j + 1]
+        for cand in (seg, re.sub(r",\s*([}\]])", r"\1", seg)):
+            try:
+                data = json.loads(cand)
+            except ValueError:
+                continue
+            if isinstance(data, list):
+                return data
+    raise ValueError("新浪快照响应无法解析为 JSON 数组")
+
+
+def _spot_sina() -> pd.DataFrame:
+    """新浪快照（自解析：保留换手率 turnoverratio）。
+
+    2026-12-01：端点与参数本地自带（不再借道 akshare 私有模块），降级链的
+    这一级可独立验证（tests/test_logic.py::test_spot_fallback_chain）。
+    2026-12-02：走统一出口 _http_get_text（出站守卫 + 共享会话），端点改 https。
+    """
+    count_text = _http_get_text(SINA_COUNT_URL, timeout=8)
     count = int(count_text.strip().strip('"') or 0)
     if count <= 0:
         raise ValueError("新浪快照总数获取失败")
-    pages = (count + 79) // 80
+    pages = (count + SINA_PAGE_SIZE - 1) // SINA_PAGE_SIZE
     rows = []
     for page in range(1, pages + 1):
-        payload = dict(zh_sina_a_stock_payload, page=str(page))
-        r = _requests.get(zh_sina_a_stock_url, params=payload,
-                          headers=EM_HEADERS, timeout=8)
-        data = _demjson.decode(r.text)
+        payload = dict(SINA_LIST_PAYLOAD, page=str(page))
+        text = _http_get_text(SINA_LIST_URL, params=payload, timeout=8)
+        data = _sina_decode(text)
         rows.extend(data if isinstance(data, list) else [])
         time.sleep(0.05)
 
@@ -195,6 +238,14 @@ def cache_is_valid(cache: dict, trade_date: dt.date) -> bool:
         return False
     if float(cache.get("ts", 0) or 0) <= 0:
         return False
+    # manifest 引用了分片代际却无对应分片 → 不完整缓存，不得放行命中（复审#1）：
+    # save_spot 失败/两次写中断会留下「主文件记 spot_gen/bars_gen，但分片缺失
+    # 或错代」的半成品；load() 只丢弃错代分片，若此处仍判有效，下次运行会直接
+    # 命中缺快照/缺日K 的缓存。历史「纯结果无快照」缓存无 spot_gen，不在此列。
+    if cache.get("spot_gen") and cache.get("spot") is None:
+        return False
+    if cache.get("bars_gen") and cache.get("bars") is None:
+        return False
     return not cache_store.is_intraday_cache(cache, trade_date)
 
 
@@ -220,8 +271,10 @@ def fetch_spot(trade_date: Optional[dt.date] = None,
               f"不实时拉取（实时接口只有最新行情，无法回补历史）")
         return None
 
-    if trade_date and trade_date == dt.date.today():
-        now = dt.datetime.now().time()
+    if trade_date and trade_date == clock.cn_today():
+        # 收盘缓冲判定走**北京时间**（clock.now_cn）：此前用宿主机本地钟，
+        # 非北京时区（如 UTC 服务器）时整体平移 8 小时。
+        now = clock.now_cn().time()
         from config import AFTER_CLOSE_BUFFER_MINUTES
         if now < dt.time(15, AFTER_CLOSE_BUFFER_MINUTES):
             print("  [提示] 当前为盘中时段：本次快照是盘中数据，仅作预览；"
@@ -229,9 +282,10 @@ def fetch_spot(trade_date: Optional[dt.date] = None,
 
     sources = (
         ("东财直连(带UA)", _spot_em_direct),
-        ("新浪akshare", _spot_sina),
+        ("新浪直连", _spot_sina),
     )
     last_err = None
+    got = None
     for label, fn in sources:
         try:
             df = _normalize_spot(fn())
@@ -239,15 +293,20 @@ def fetch_spot(trade_date: Optional[dt.date] = None,
                 partial = bool(df.attrs.get("partial"))
                 print(f"  [数据源] 快照来自: {label}（{len(df)} 条）"
                       + ("［轻微缺行：本次使用、不落缓存，下次运行重拉］" if partial else ""))
-                if trade_date and cache_dir and not partial:
-                    try:
-                        cache_store.save_spot(cache_dir, trade_date, df)
-                        print(f"  [缓存] 快照已存入滚动缓存: {trade_date}")
-                    except Exception as e:
-                        print(f"  [提示] 快照缓存保存失败（不影响本次运行）: {e}")
-                return df
+                got = (df, partial)
+                break
         except Exception as e:
             last_err = e
             print(f"  [尝试] {label} 失败: {e}")
-    print(f"  [错误] 两个快照源均不可用，最后错误: {last_err}")
-    return None
+    if got is None:
+        print(f"  [错误] 两个快照源均不可用，最后错误: {last_err}")
+        return None
+    df, partial = got
+    if trade_date and cache_dir and not partial:
+        # 快照落盘失败必须上抛（复审#1）：此前吞掉异常继续返回 df，pipeline
+        # 随后无条件 save_result，会把新结果与旧/缺快照提交成「有效缓存」，
+        # 下次运行静默复用不一致数据。落盘失败＝本次快照提交整体失效，让运行
+        # 显式失败（保留上一次已提交的好缓存），而非带病继续。
+        cache_store.save_spot(cache_dir, trade_date, df)
+        print(f"  [缓存] 快照已存入滚动缓存: {trade_date}")
+    return df

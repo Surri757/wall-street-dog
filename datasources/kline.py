@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import math
 import threading
 import time
 from typing import Optional
@@ -45,7 +46,16 @@ def _daily_em_direct(code: str, end_date: dt.date) -> pd.DataFrame:
 
 
 def _turnover_em(code: str, start: dt.date, end: dt.date) -> dict:
-    """东财日K 的 f61 字段（与 _daily_em_direct 同一端点、同一套表头）。"""
+    """东财日K 的 f61 字段（与 _daily_em_direct 同一端点、同一套表头）。
+
+    异常口径（2026-12-02 复审#4/#6/#9，与 fetch_daily 同款纪律）：
+    - **源故障**（网络/主机不可达）→ 异常向上抛；
+    - **该股在此源无数据**（klines 缺失/为空，或结构合法但 f61 全为 "-"
+      停牌占位）→ 抛 EmptyDataError，换源即可，不计源故障；
+    - **格式漂移/数值污染**（klines 非空但零行结构合法＝列数漂移；或结构
+      合法、有可解析数值但零有限值＝全 nan/inf）→ 抛 RuntimeError 计入源
+      故障。此前把整段停牌的 "-" 占位也误判为漂移 → 累积在线源熔断（复审#4）。
+    """
     params = {
         "secid": to_secid(code),
         "fields1": "f1,f2,f3,f4,f5,f6",
@@ -53,32 +63,74 @@ def _turnover_em(code: str, start: dt.date, end: dt.date) -> dict:
         "klt": "101", "fqt": "1",
         "beg": start.strftime("%Y%m%d"), "end": end.strftime("%Y%m%d"),
     }
-    try:
-        data = _http_get_json(EM_KLINE_URL, params,
-                              referer=f"https://quote.eastmoney.com/{code}.html",
-                              retries=1)
-    except Exception:                          # noqa: BLE001 补充字段：失败即空
-        return {}
+    data = _http_get_json(EM_KLINE_URL, params,
+                          referer=f"https://quote.eastmoney.com/{code}.html",
+                          retries=1)
+    klines = data.get("klines") or []
     out: dict = {}
-    for line in data.get("klines") or []:
+    n_struct = 0      # 结构合法行（列数 >= 11，含 f61 位）
+    n_numeric = 0     # f61 可解析为 float（含 nan/inf 等非有限值）
+    for line in klines:
         p = str(line).split(",")
         if len(p) >= 11:
+            n_struct += 1
             try:
-                out[p[0]] = float(p[10])
-            except ValueError:                 # 停牌日等 "-" 占位
+                v = float(p[10])
+            except ValueError:                 # 停牌日 "-" 占位：合法但无数据
                 continue
+            n_numeric += 1
+            if math.isfinite(v):               # nan/inf 污染 → 丢弃（复审#6）
+                out[p[0]] = v
+    if not out:
+        if not klines:
+            raise EmptyDataError(f"东财日K无 {code} 的换手数据")
+        if n_struct == 0:
+            # 非空 klines 但零行结构合法（列数漂移）→ 源故障（复审#9）
+            raise RuntimeError(f"东财日K格式漂移: {code} klines {len(klines)} 行"
+                               "列数不足 11（f61 口径变化）")
+        if n_numeric > 0:
+            # 结构合法、有可解析数值但零有限值（全 nan/inf）→ 源故障（复审#6）
+            raise RuntimeError(f"东财日K格式漂移: {code} klines {len(klines)} 行"
+                               "换手全为非有限值（nan/inf）")
+        # 结构合法、f61 全为 "-" 停牌占位 → 整段停牌，合法但无数据（复审#4）
+        raise EmptyDataError(f"东财日K {code} 区间全停牌（f61 全占位），无换手数据")
     return out
 
 
 def fetch_turnover(code: str, start: dt.date, end: dt.date) -> dict:
-    """个股区间内每日换手率（百分数）→ {"YYYY-MM-DD": 换手率}；取不到返回 {}。
+    """个股区间内每日换手率（百分数）→ {"YYYY-MM-DD": 换手率}。
 
     两源互备：东财日K → 新浪日K。东财会整晚主动断连（2026-11-25 实测，编号主机
     亦然），新浪是主流程日K降级链一直在用的源；两源数值逐日一致（同日实测全筑
-    股份 11-20 / 11-23：13.9% / 15.8%）。只服务少数几只票的补充字段，不重试，
-    失败返回空由调用方继续降级。
+    股份 11-20 / 11-23：13.9% / 15.8%）。只服务少数几只票的补充字段，不重试。
+
+    返回值口径（2026-12-01 起与「源故障」可区分）：
+    - {} = **所有源都正常应答、但该股无换手数据**（新股/停牌/无成交）；
+    - 抛异常 = **至少一级源真故障**（网络/依赖不可用）。
+
+    2026-12-02 复审 B-3 修正：此前用**一个 `answered` 布尔**混着表达两件事
+    （源正常应答「无数据」 vs 源真故障），于是——东财抛 EmptyDataError（该股无
+    数据，源正常）→ answered=True；随后新浪抛网络故障 → 因 `not answered` 不
+    成立 → **返回 {} 而不抛**。上层收到 {} 当成「源正常但该股无数据」→ **不计入
+    熔断计数** → 熔断永不触发。即「只有源故障才计数」这条口径此前只在「两级源
+    都故障」时成立。
+
+    现在的口径：EmptyDataError（源正常答复「该股无数据」）与真故障**分开记**，
+    只要**任何一级源真故障**就上抛——否则一次新浪抖动会被东财的「无数据」掩盖，
+    调用方看不到源已坏，熔断计数永远不涨。
     """
-    return _turnover_em(code, start, end) or _turnover_sina(code, start, end)
+    last_err: Exception | None = None
+    for fn in (_turnover_em, _turnover_sina):
+        try:
+            return fn(code, start, end)
+        except EmptyDataError:
+            continue           # 源正常应答，只是该股无数据 → 试下一级源
+        except Exception as e:  # noqa: BLE001 源故障 → 换下一级源，但**记下**
+            last_err = e
+            continue
+    if last_err is not None:
+        raise last_err          # 有任何一级真故障 → 上抛（调用方计入熔断计数）
+    return {}                   # 各级源都正常答复「该股无数据」
 
 
 def _daily_tx_direct(code: str, end_date: dt.date) -> pd.DataFrame:
@@ -145,27 +197,41 @@ def _daily_sina(code: str, end_date: dt.date) -> pd.DataFrame:
 
 
 def _turnover_sina(code: str, start: dt.date, end: dt.date) -> dict:
-    """新浪日K 的换手率列（=成交量/流通股本，小数口径）→ {date: %}；失败 {}。"""
+    """新浪日K 的换手率列（=成交量/流通股本，小数口径）→ {date: %}。
+
+    异常口径同 _turnover_em：源故障（节流/封锁/依赖缺失/非空缺列/全非有限值）
+    向上抛 RuntimeError；空响应或该股无数据抛 EmptyDataError。
+    """
     if ak is None:
-        return {}
+        raise ImportError("akshare 不可用（新浪日K降级链断了）")
     try:
         with _sina_guard():
             raw = ak.stock_zh_a_daily(symbol=to_tx_symbol(code),
                                       start_date=start.strftime("%Y%m%d"),
                                       end_date=end.strftime("%Y%m%d"), adjust="")
             time.sleep(0.2)
-    except Exception:                          # noqa: BLE001 节流/封锁/解析失败即空
-        return {}
-    if not isinstance(raw, pd.DataFrame) or "turnover" not in raw.columns:
-        return {}
+    except Exception as e:                     # noqa: BLE001 节流/封锁/解析失败
+        raise RuntimeError(f"新浪日K换手取数失败: {type(e).__name__}: {e}")
+    if not isinstance(raw, pd.DataFrame):
+        raise EmptyDataError("新浪日K换手响应非 DataFrame")
+    if "turnover" not in raw.columns:
+        # 非空响应缺必需列 = 格式漂移（源故障，复审#6）；空响应 = 该股无数据
+        if len(raw):
+            raise RuntimeError(f"新浪日K格式漂移: {code} 非空 {len(raw)} 行缺 turnover 列")
+        raise EmptyDataError(f"新浪日K无 {code} 的换手数据")
     out: dict = {}
     for d, v in zip(raw["date"], raw["turnover"]):
         try:
             v = float(v)
         except (TypeError, ValueError):
             continue
-        if v == v:
+        if math.isfinite(v):                   # inf 此前经 v==v 漏过（复审#6）
             out[str(d)[:10]] = 100.0 * v
+    if not out:
+        if len(raw):
+            # 口径同 _turnover_em（复审#9/#6）：非空但零有限值 = 格式漂移，计源故障
+            raise RuntimeError(f"新浪日K格式漂移: {code} {len(raw)} 行零行可解析换手")
+        raise EmptyDataError(f"新浪日K无 {code} 的换手数据")
     return out
 
 

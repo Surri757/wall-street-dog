@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 
 import numpy as np
 
@@ -281,13 +282,23 @@ def load_artifact() -> dict | None:
 
 # ---------------------------------------------------------------- 推理
 
-def _sigmoid(p):
-    p = np.clip(p, 1e-6, 1 - 1e-6)
-    return 1.0 / (1.0 + np.exp(-p))
+def _sigmoid(x):
+    """logit → 概率（1/(1+e^-x)）。
+
+    2026-12-01 修正：原实现把**logit** 当概率裁剪到 [1e-6, 1-1e-6] 再取
+    sigmoid → 任何 logit 都被压成 [0.5, 0.731]，还原不出原概率（序不变、值
+    全错）。old_promo_p 是 P1/P2 的训练特征，值错了模型就学不到东西。
+    """
+    x = max(-60.0, min(60.0, float(x)))
+    return 1.0 / (1.0 + math.exp(-x))
 
 
 def _old_prob(r: dict):
-    """旧晋级概率：优先 old_promo_p 字段；缺省由旧模型 logit(model_score) 还原。"""
+    """旧晋级概率：优先 old_promo_p 字段；缺省由旧模型 logit(model_score) 还原。
+
+    与数据层同源（premium_data.old_prob_of）——生产链回填 old_promo_p 用的是
+    同一套逻辑；数据层不可用（如被测试替身替换）时用本地等价实现。
+    """
     v = r.get("old_promo_p")
     if v is not None:
         try:
@@ -295,12 +306,17 @@ def _old_prob(r: dict):
         except (TypeError, ValueError):
             pass
     ms = r.get("model_score")
-    if ms is not None:
-        try:
-            return float(_sigmoid(float(ms)))
-        except (TypeError, ValueError):
-            return None
-    return None
+    if ms is None:
+        return None
+    try:
+        ms = float(ms)
+    except (TypeError, ValueError):
+        return None
+    try:
+        from .premium_data import old_prob_of
+        return old_prob_of({"model_score": ms})
+    except Exception:                      # noqa: BLE001 数据层不可用 → 本地等价
+        return _sigmoid(ms)
 
 
 def score_rows(rows: list[dict], art: dict) -> list[dict]:

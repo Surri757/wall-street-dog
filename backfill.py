@@ -23,6 +23,7 @@ import os
 import time
 
 import fstore
+import outdir
 import pandas as pd
 
 import data_source
@@ -211,9 +212,12 @@ def main():
     ap = argparse.ArgumentParser(description="二板定龙头历史样本回灌")
     ap.add_argument("--days", type=int, default=21,
                     help="回看的自然日跨度（默认21；池接口只保留约3周）")
-    ap.add_argument("--out", default="out", help="输出目录（默认 out）")
+    ap.add_argument("--out", default=None,
+                    help="输出目录（默认 out；可用环境变量 WSD_OUT_DIR 覆盖）")
     ap.add_argument("--dry-run", action="store_true", help="只统计不写文件")
     args = ap.parse_args()
+    # 池存档/日历副本等路径随输出目录统一下发（此前各自硬编码 "out"）
+    args.out = outdir.configure(args.out)
 
     end = dt.date.today() - dt.timedelta(days=1)
     print(f"探测最近 {args.days} 个自然日的可回灌交易日（东财历史池）...")

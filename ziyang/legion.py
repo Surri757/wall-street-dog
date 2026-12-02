@@ -34,12 +34,23 @@ import os
 
 import fstore
 import pandas as pd
+from syncmsg import SyncMsg
 
 from . import config as C
 from .seatdata import probe_yyb_code
 
-LEGION_JSON = os.path.join(C.ROOT, "out", "research", "fusion", "legion.json")
-RELAY_RAW = os.path.join(C.ROOT, "out", "research", "fusion", "_relay_fresh_raw.json")
+def legion_json() -> str:
+    """军团状态档路径（**运行时**取 config，--out 变更即时生效）。
+
+    复审 B-4：此前硬编码 <ROOT>/out/research/fusion，--out 时军团状态仍写进
+    默认目录，与融合画像/紫阳画像分家成两棵树。
+    """
+    return os.path.join(C.FUSION_DIR, "legion.json")
+
+
+def relay_raw() -> str:
+    """relay 原始档路径（运行时取，--out 变更即时生效）。"""
+    return os.path.join(C.FUSION_DIR, "_relay_fresh_raw.json")
 
 MEMBER_N = 5              # 军团定额
 EVIDENCE_WINDOW = 90      # 证据回看（自然日）
@@ -72,25 +83,101 @@ def load_state() -> dict:
     名单一起抹掉，事后无从追查。占用类读失败（OSError）照常抛出——调用方按
     「进化失败、沿用现有名单」处理，不得在没读到旧状态时回写。
     """
-    if os.path.exists(LEGION_JSON):
+    lj = legion_json()
+    if os.path.exists(lj):
         try:
-            with open(LEGION_JSON, encoding="utf-8") as f:
+            with open(lj, encoding="utf-8") as f:
                 return json.load(f)
         except ValueError as e:            # JSON 解析/解码失败 = 内容坏了
             try:
-                os.replace(LEGION_JSON, LEGION_JSON + ".corrupt")
+                os.replace(lj, lj + ".corrupt")
             except OSError:
                 pass
             print(f"[军团] legion.json 损坏（{type(e).__name__}），已隔离为 "
                   ".corrupt，按空起步（现役回退 DEFAULT_SQUAD）")
     return {"members": {}, "challengers": {}, "reviews": [],
-            "last_review": ""}
+            "last_review": "", "degraded": []}
 
 
 def _save_state(state: dict) -> None:
     state["updated_at"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    fstore.write_text(LEGION_JSON,
+    fstore.write_text(legion_json(),
                       json.dumps(state, ensure_ascii=False, indent=2, default=str))
+
+
+# ---------------------------------------------------------------- 状态迁移
+def _degraded_key(seat: str, kind: str) -> tuple[str, str]:
+    """降级台账去重键：（席位, 原因类型）。"""
+    return (str(seat or ""), str(kind or ""))
+
+
+def _kind_from_reason(reason: str) -> str:
+    """从旧版留痕的原因文本反推原因类型（v5 记录没有 kind 字段）。"""
+    if "探码" in reason:
+        return "probe"
+    if "csv" in reason.lower():
+        return "csv"
+    return "unknown"
+
+
+def _migrate_degraded(state: dict) -> list[dict]:
+    """v5 → v6 状态迁移：从旧 reviews 留痕恢复未解决降级（补顶层 degraded 台账）。
+
+    v5（第四轮 P2 修复前）失败评审只往 reviews 留痕写 degraded:true 记录，
+    **没有顶层 degraded 台账**；v6 加载旧文件后原样返回，同月非强制早退只读
+    不存在的顶层字段 → 直接 ok=True：部署新 head 后，旧降级信号全丢。
+
+    还原口径：reviews 留痕按轮次追加，取「留痕里最后一次评审日」的那一块
+    （同日多轮合并）中的 degraded:true 记录 = 该轮未解决的降级；更早轮次的
+    失败已被后续评审覆盖，不重复计入（否则陈年失败永久挂着）。无日期的留痕
+    按「轮次未知」保守计入。
+
+    v5 记录没有 kind 字段：按 reason 文本归类（探码失败→probe、CSV 拉取失败
+    →csv），其余归 unknown；补 month 字段，migrated=True 标记来源为迁移而
+    非本轮实测。迁移不得因旧文件崩掉（异常一律降级为空台账）。
+    """
+    try:
+        reviews = [r for r in (state.get("reviews") or []) if isinstance(r, dict)]
+        if not reviews:
+            return []
+        last_date = max(str(r.get("date") or "") for r in reviews)
+        out: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        for r in reviews:
+            date = str(r.get("date") or "")
+            if date and date != last_date:
+                continue                  # 更早轮次：已被后续评审覆盖
+            if not r.get("degraded"):
+                continue
+            seat = str(r.get("seat") or "")
+            if not seat:
+                continue
+            kind = str(r.get("kind")
+                       or _kind_from_reason(str(r.get("reason") or "")))
+            key = _degraded_key(seat, kind)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"date": date, "month": date[:7],
+                        "action": r.get("action") or "skip", "seat": seat,
+                        "kind": kind, "reason": r.get("reason") or "",
+                        "degraded": True, "migrated": True})
+        return out
+    except Exception:                    # noqa: BLE001 迁移失败不得崩掉旧状态
+        return []
+
+
+def _effective_degraded(state: dict) -> tuple[list[dict], bool]:
+    """当前状态的未解决降级台账 + 是否旧版（缺顶层台账）。
+
+    返回 (台账, legacy)。legacy=True = 状态文件是 v5 旧形状（只有 last_review
+    + reviews 留痕，没有顶层 degraded 字段），此时台账由旧留痕迁移还原
+    （见 _migrate_degraded）。
+    """
+    raw = state.get("degraded")
+    if isinstance(raw, list):
+        return list(raw), False
+    return _migrate_degraded(state), True
 
 
 # ---------------------------------------------------------------- 证据
@@ -105,10 +192,9 @@ def _seat_cofires(code: str, ign: pd.DataFrame) -> set[tuple]:
 
     西大街（10046745）走 kaiyuan 专属档；其余在 partner_trades/。
     """
-    csv = (os.path.join(C.ROOT, "out", "research", "kaiyuan", "seat_trades.csv")
+    csv = (C.KAIYUAN_TRADES_CSV
            if code == "10046745"
-           else os.path.join(C.ROOT, "out", "research", "fusion",
-                             "partner_trades", f"{code}.csv"))
+           else os.path.join(C.FUSION_PARTNER_DIR, f"{code}.csv"))
     if not os.path.exists(csv):
         return set()
     from .fusion import _dedupe_net_buys
@@ -153,8 +239,7 @@ def _evidence(cofires: set[tuple], ign: pd.DataFrame, asof: dt.date,
 # ---------------------------------------------------------------- 拉取
 def _ensure_member_csv(code: str) -> bool:
     """成员明细 CSV 就位（无则拉全量；与 fusion 拉取同纪律：空/失败不落盘）。"""
-    from .fusion import PARTNER_DIR
-    path = os.path.join(PARTNER_DIR, f"{code}.csv")
+    path = os.path.join(C.FUSION_PARTNER_DIR, f"{code}.csv")
     if os.path.exists(path):
         return True
     try:
@@ -169,17 +254,59 @@ def _ensure_member_csv(code: str) -> bool:
 
 
 # ---------------------------------------------------------------- 评审
-def review(force: bool = False, today: dt.date | None = None) -> str:
+def review(force: bool = False, today: dt.date | None = None) -> SyncMsg:
     """月度军团重排（每月首个 daily_sync 自动触发；force=True 手动）。
 
     在任 5 席 + 挑战者池（relay raw 非通道席位，yyb 探码入池）统一按滚动
     证据分排序；在任稳定条款（HYSTERESIS）防换血震荡；决策与依据全量留痕。
+
+    返回 SyncMsg（复审#5）：探码/明细拉取失败被记 skip 后评审照常完成，此前
+    只返回普通摘要串 → daily_sync 无从得知，整体仍记 ok:true。
+
+    第四轮 P2（维护者 2026-12-02 复审，两项合并前必修）：
+    - P2-1 预取失败进降级清单：Top-10 挑战者预取（探码 + 明细 CSV）此前**完全
+      忽略 `_ensure_member_csv()` 的返回值**——成员已满、`_admit()` 根本不会被
+      调用时，失败不进 decisions → fails 为空 → review()/daily_tick() 返回
+      ok=True；缺失明细还让挑战者证据分归零、悄悄改变换血判断。现在预取失败
+      与 `_admit()` 失败共用同一去重台账（按（席位, 原因类型）只记一条）。
+    - P2-2 未解决的降级在重跑后仍可观测：降级原因持久化进 legion.json 的
+      `degraded`，同月重跑的早退分支据此继续返回 ok=False，不再改记成功；
+      下次评审无失败即清空，早退分支才回到 ok=True。
+
+    第五轮 P1（维护者 2026-12-02 复审）：
+    - P1-1 完整重跑不再清空「未复验」的旧降级：台账从持久化状态**继承**，不是
+      每轮从空 dict 开始无条件覆盖。只有本轮**实际复验**成功/恢复的条目才清
+      除；本轮既没预取也没入册（席位已跌出 Top-10 且成员已满）的旧降级原样
+      保留，评审继续返回 ok=False。
+    - P1-2 v5 → v6 状态迁移：旧状态（只有 last_review + reviews[].degraded，
+      没有顶层 degraded 台账）加载后由 `_migrate_degraded()` 还原未解决降级；
+      缺少顶层台账时的早退分支**保守返回失败**，不把旧降级洗成成功。
     """
     today = today or dt.date.today()
     state = load_state()
     month = today.strftime("%Y-%m")
+    prior, legacy = _effective_degraded(state)   # 旧版状态在此迁移还原台账
     if not force and state.get("last_review") == month:
-        return f"军团评审：{month} 已完成（跳过）"
+        # 第四轮 P2-2 + 第五轮 P1-2：上轮评审留下**未解决的降级**时，早退不得
+        # 改记成功——否则同月/同日重跑会把 ok=False 洗成 ok=True，紫阳 degraded
+        # 不再包含军团问题，sync_status.json 被覆盖成成功（降级就此消失）。
+        if prior:
+            reasons = "；".join(f"{d.get('seat')}：{d.get('reason')}" for d in prior)
+            if legacy:
+                # 迁移落盘：台账补成 v6 形状，后续早退直接读台账（仍 ok=False）
+                state["degraded"] = prior
+                _save_state(state)
+            return SyncMsg(f"军团评审：{month} 已评审（降级未解决）", ok=False,
+                           error=reasons)
+        if legacy:
+            # 旧版状态且留痕里也还原不出降级：**无法确认**上轮是否降级 → 保守
+            # 返回失败。这里刻意**不**落盘空台账：落盘后下次早退会按「v6 空台账」
+            # 放行，把「无法确认」洗成成功（旧降级信号就此消失）。等下一次完整
+            # 评审/强制重评重建台账后再回到正常早退。
+            return SyncMsg(f"军团评审：{month} 已评审（旧版台账待确认）", ok=False,
+                           error=("军团状态为旧版（缺少降级台账），无法确认上轮"
+                                  "是否降级；请强制重评以重建台账"))
+        return SyncMsg(f"军团评审：{month} 已完成（跳过）", ok=True)
 
     ign = _zy_ignitions()
     members = dict(state.get("members") or {})
@@ -189,15 +316,70 @@ def review(force: bool = False, today: dt.date | None = None) -> str:
         members = {n: {"code": v["code"]} for n, v in DEFAULT_SQUAD.items()}
     if not challengers:                    # 挑战者池种子：relay raw 非通道席位
         challengers = _seed_challengers(exclude=set(members))
+    # 决策与降级台账（第四轮 P2-1）：预取与 _admit() 共用同一台账，按
+    # （席位, 原因类型）去重——同一席位的同一失败只记一条，不重复计数。
+    decisions: list[dict] = []
+    degraded: dict[tuple[str, str], dict] = {}
+    # 第五轮 P1-1：**继承**上一轮未解决的降级台账。完整重跑不得从空 dict 开始
+    # 无条件覆盖持久化台账——否则「本轮未实际复验」的旧降级被静默清空并返回
+    # ok=True（如某席位已跌出 Top-10 且成员已满，本轮既不预取也不 _admit()）。
+    # 只有本轮真正复验成功/恢复的条目才由 _resolve() 清除。
+    for rec in prior:
+        seat = str(rec.get("seat") or "")
+        if not seat:
+            continue
+        key = _degraded_key(seat, str(rec.get("kind") or ""))
+        carried = dict(rec)
+        carried["carried_over"] = True
+        degraded[key] = carried
+
+    def _degrade(seat: str, kind: str, reason: str) -> None:
+        """登记一条降级（预取失败 / 入册前置失败共用；同席位同原因只记一次）。
+
+        本轮再次失败 = 旧降级被**实际复验为仍然存在** → 用本轮记录覆盖继承来
+        的旧记录（日期推进到本轮），并写入本轮留痕；本轮同席位同原因重复触发
+        则去重（只记一条）。
+        """
+        key = _degraded_key(seat, kind)
+        if key in degraded and not degraded[key].get("carried_over"):
+            return
+        rec = {"date": today.isoformat(), "month": month, "action": "skip",
+               "seat": seat, "kind": kind, "reason": reason, "degraded": True}
+        degraded[key] = rec
+        decisions.append(rec)
+
+    def _resolve(seat: str, kind: str | None = None) -> None:
+        """该席位的降级本轮已恢复（实际复验成功）→ 从未解决降级清单移除。
+
+        kind=None 表示该席位的全部原因类型均已恢复（入册成功）；给出 kind 时
+        只清该类型（探码成功只清 probe，明细就位只清 csv）——第五轮非阻塞项：
+        探码恢复后不得让同一席位同时挂着 probe 与 csv 两条原因。
+        """
+        for k in [k for k in degraded
+                  if k[0] == seat and (kind is None or k[1] == kind)]:
+            degraded.pop(k, None)
+
     # 挑战者证据就位：按 relay 频次 Top-10 探码+拉明细（一次性，结果持久化；
     # 无码/无档的挑战者证据分记 0，不参与换血判定——不 network 轰炸）
+    #
+    # 第四轮 P2-1：预取失败此前**完全被忽略**（_ensure_member_csv() 的返回值直接
+    # 丢弃）——成员已满时 _admit() 不会被调用，失败不进 decisions → fails 为空
+    # → review()/daily_tick() 返回 ok=True；缺失明细还会让挑战者证据分归零、
+    # 悄悄改变换血判断。现在预取失败与 _admit() 失败同样进结构化降级清单。
     top_c = sorted(challengers.items(),
                    key=lambda kv: -kv[1].get("relay_n", 0))[:10]
     for n, c in top_c:
         if not c.get("code"):
             c["code"] = probe_yyb_code(n, *_probe_sample(n))
-        if c.get("code"):
-            _ensure_member_csv(c["code"])
+            if not c.get("code"):
+                _degrade(n, "probe", "探码失败，留池待下月")
+                continue
+        # 已有/刚取到 yyb 码 → 探码类降级已恢复（只清 probe，不动 csv）
+        _resolve(n, "probe")
+        if not _ensure_member_csv(c["code"]):
+            _degrade(n, "csv", "CSV 拉取失败，留池待下月")
+        else:
+            _resolve(n, "csv")            # 明细就位 → csv 类降级已恢复
 
     def _ev(code: str | None, incumbent: bool) -> dict:
         cofires = _seat_cofires(code, ign) if code else set()
@@ -212,16 +394,17 @@ def review(force: bool = False, today: dt.date | None = None) -> str:
     ranked_m = sorted(ev_m.items(), key=key)
     ranked_c = sorted(ev_c.items(), key=key)
 
-    decisions, demoted, promoted = [], [], []
+    demoted, promoted = [], []
 
     def _admit(name, e):
         """挑战者入册前置：探码（无码）+ 查重（名异码同防重复入册）+ 拉明细。"""
         code = e.get("code")
         if not code:
             code = probe_yyb_code(name, *_probe_sample(name))
+            if code:
+                _resolve(name, "probe")   # 探码成功 → probe 类降级已恢复
         if not code:
-            decisions.append({"date": today.isoformat(), "action": "skip",
-                              "seat": name, "reason": "探码失败，留池待下月"})
+            _degrade(name, "probe", "探码失败，留池待下月")
             return None
         if code in {m.get("code") for m in members.values()}:
             decisions.append({"date": today.isoformat(), "action": "skip",
@@ -232,9 +415,9 @@ def review(force: bool = False, today: dt.date | None = None) -> str:
                               "seat": name, "reason": "通道型/量化散户，政策剔除"})
             return None
         if not _ensure_member_csv(code):
-            decisions.append({"date": today.isoformat(), "action": "skip",
-                              "seat": name, "reason": "CSV 拉取失败，留池待下月"})
+            _degrade(name, "csv", "CSV 拉取失败，留池待下月")
             return None
+        _resolve(name)                 # 预取失败本轮已恢复 → 不算未解决降级
         return code
 
     # ① 空位补齐：成员不足定额时按证据分直接晋升（补位≠置换，无稳定条款）
@@ -296,8 +479,12 @@ def review(force: bool = False, today: dt.date | None = None) -> str:
     for n, c in challengers.items():
         c["evidence"] = _ev(c.get("code"), False)
 
+    # 未解决降级清单（第四轮 P2-2）：持久化进 legion.json，重跑后仍可观测；
+    # 本轮无失败即清空（降级已恢复 → 早退分支可回到 ok=True）。
+    fails = [f"{d.get('seat')}：{d.get('reason')}" for d in degraded.values()]
     state.update({"members": members, "challengers": challengers,
                   "last_review": month, "member_n": MEMBER_N,
+                  "degraded": list(degraded.values()),
                   "policy": {"half_life_days": HALF_LIFE,
                              "hysteresis": HYSTERESIS,
                              "evidence_window_days": EVIDENCE_WINDOW}})
@@ -306,14 +493,17 @@ def review(force: bool = False, today: dt.date | None = None) -> str:
 
     pm = "、".join(n for n, _ in promoted) or "无"
     dm = "、".join(demoted) or "无"
-    return f"军团重排[{month}]：晋升 {pm}｜降出 {dm}｜成员 {len(members)}/{MEMBER_N}"
+    summary = f"军团重排[{month}]：晋升 {pm}｜降出 {dm}｜成员 {len(members)}/{MEMBER_N}"
+    if fails:
+        return SyncMsg(summary, ok=False, error="；".join(fails))
+    return SyncMsg(summary, ok=True)
 
 
 def _probe_sample(name: str) -> tuple[str, str]:
     """从 relay raw 取该席位的一个 (股票代码, 日期) 样本（探码入参）。"""
-    if not os.path.exists(RELAY_RAW):
+    if not os.path.exists(relay_raw()):
         return "", ""
-    df = pd.read_json(RELAY_RAW, convert_dates=False)
+    df = pd.read_json(relay_raw(), convert_dates=False)
     df["code"] = df["code"].astype(str).str.zfill(6)
     hit = df[df["partner"] == name]
     if not len(hit):
@@ -325,9 +515,9 @@ def _probe_sample(name: str) -> tuple[str, str]:
 def _seed_challengers(exclude: set[str]) -> dict[str, dict]:
     """挑战者池种子：relay raw 同日榜非通道席位（剔除在任），探码入池。"""
     out: dict[str, dict] = {}
-    if not os.path.exists(RELAY_RAW):
+    if not os.path.exists(relay_raw()):
         return out
-    df = pd.read_json(RELAY_RAW, convert_dates=False)
+    df = pd.read_json(relay_raw(), convert_dates=False)
     df["code"] = df["code"].astype(str).str.zfill(6)
     z = df[(df["seat"] == "ziyang") & (df["tag"] == "cur")
            & ~df["partner"].apply(lambda n: any(c in n for c in CHANNELS))
@@ -351,14 +541,13 @@ def active_squad() -> dict[str, dict]:
     members = state.get("members") or {}
     if members:
         # 有档案即用现役成员（哪怕暂缺 1 席——回退陈旧兜底反而失真）
-        from .fusion import PARTNER_DIR
         out = {}
         for n, m in members.items():
             code = m.get("code")
             if code == "10046745":          # 西大街走 kaiyuan 专属档
                 out[n] = {"code": code, "csv": None}
                 continue
-            csv = os.path.join(PARTNER_DIR, f"{code}.csv")
+            csv = os.path.join(C.FUSION_PARTNER_DIR, f"{code}.csv")
             out[n] = {"code": code,
                       "csv": (f"{code}.csv" if os.path.exists(csv) else None)}
         return out
@@ -380,9 +569,14 @@ def seat_weights() -> dict[str, float]:
     return weights
 
 
-def daily_tick() -> str:
-    """daily_sync 挂点：月边界自动评审（当月已评即跳过）；其余日只读。"""
-    return f"军团tick：{review()}"
+def daily_tick() -> SyncMsg:
+    """daily_sync 挂点：月边界自动评审（当月已评即跳过）；其余日只读。
+
+    评审内部的降级（探码/明细拉取失败）随 SyncMsg 外传，不再被摘要串吞掉。
+    """
+    r = review()
+    return SyncMsg(f"军团tick：{r}", ok=bool(getattr(r, "ok", True)),
+                   error=getattr(r, "error", None))
 
 
 def report() -> str:
@@ -398,6 +592,11 @@ def report() -> str:
     if ch:
         lines.append(f"挑战者池（{len(ch)}）："
                      + "、".join(sorted(ch)[:6]) + ("…" if len(ch) > 6 else ""))
+    deg, _legacy = _effective_degraded(st)   # 未解决降级（旧版状态按迁移口径还原）
+    if deg:
+        lines.append(f"未解决降级（{len(deg)}）："
+                     + "、".join(f"{d.get('seat')}（{d.get('reason')}）"
+                                for d in deg))
     for d in (st.get("reviews") or [])[-6:]:
         lines.append(f"  [{d.get('date')}] {d.get('action')} {d.get('seat')} "
                      f"({str(d.get('reason', ''))[:44]})")

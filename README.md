@@ -165,6 +165,71 @@ python calibrate.py
 python backfill.py
 ```
 
+## ⚠ 破坏性变更（2026-12-02 本次更新）
+
+本节列出会**影响既有数据/脚本/自动化**的变更。升级前请先读一遍。
+
+### 1) 缓存结构变更：旧缓存整体作废（首次运行会重拉一次数据）
+
+滚动缓存从「一个包」拆成**三个分片**：
+
+| 变更前 | 变更后 |
+|---|---|
+| `out/cache/{date}.pkl`（快照 + 日K + 结果打包在一起） | `out/cache/{date}.pkl`（元数据 + 结果）<br>`out/cache/{date}.spot.pkl`（全市场快照）<br>`out/cache/{date}.bars.pkl`（日K） |
+
+- `CACHE_VERSION` 由 **27 → 29** ⇒ **旧缓存整体作废**：升级后的**首次运行会
+  把窗口内 3 个交易日的数据整体重拉一遍**（实测多花 1~3 分钟，视接口速度）。
+  之后即恢复增量拼接的常规速度。（28=三分片；29=分片代际一致性：分片先写、
+  主文件最后写作为提交点，manifest 记 `spot_gen/bars_gen`，读端拒收代际不符
+  的分片——第二次写失败不再形成「新主文件 + 旧分片」的静默错配。）
+- 旧的单文件缓存 `cache_spot.pkl` / `cache_result.pkl` 会被自动清理。
+- 想手工确认：`ls out/cache/` 应看到同一天的 3 个文件。
+
+### 2) 新增输出目录环境变量 `WSD_OUT_DIR`；`--out` 默认值改为 None
+
+- 新增环境变量 **`WSD_OUT_DIR`**：优先级 = 命令行 `--out` > `WSD_OUT_DIR` > 默认 `out`。
+  供定时任务 / 服务化部署使用（原来只能靠 `--out` 传参）。
+  ```cmd
+  set WSD_OUT_DIR=D:\wsd_data
+  python main.py
+  ```
+- `--out` 的**默认值由 `"out"` 改为 `None`**（由环境变量 / 默认值决定）。行为等价，
+  但脚本里读 `args.out` 的代码要注意它可能已是最终解析后的路径。
+- 四个命令行入口都带 `--out`：`main.py` / `backfill.py` / `calib/cli.py` /
+  `research_scan.py`；`work.py`（交互菜单）没有 `--out` 参数，但同样走
+  `outdir` 解析，因此**也会读 `WSD_OUT_DIR`**。各入口的输出目录现已完全一致。
+  `run_daily.bat` 的日志（`auto.log`）也落在 `WSD_OUT_DIR` 同一棵树下。
+- **相对路径按 CWD 解析**（当前工作目录），此前紫阳模块（ziyang）按仓库根解析 →
+  `--out out2` 时两侧落到不同目录、互相看不见。现在统一为 CWD 基准。
+- `--out` 现已**整树透传**：池存档、日历副本、vane（台账/报告/换手库/模型工件）、
+  auction（台账/分时原料）、紫阳（画像/预判台账/融合/军团/题材）、
+  premium11（模型工件**与训练数据**同目录）都落在同一棵树下。
+
+### 3) 新增工件 `out/sync_status.json`
+
+旁路模块（紫阳等）的同步状态落盘文件，用于区分「今天确实没信号」与「旁路模块
+挂掉了」。主报告里也会渲染失败提示，不再静默省略整节。
+
+### 4) 新增 CI workflow
+
+`.github/workflows/ci.yml`：推送 / PR 自动跑**离线**测试与 ruff 静态检查
+（`WSD_OFFLINE=1`，不联网、不拉行情）。本地复现：
+
+```bash
+pip install -r requirements.txt
+pip install "pytest>=8" "ruff==0.17.1"   # dev 依赖不在 requirements.txt（与 CI 同版本）
+python -m pytest -q                    # 全量（个别用例要联网）
+WSD_OFFLINE=1 python -m pytest -q      # 与 CI 同口径（离线）
+python -m ruff check .                 # 静态检查
+```
+
+### 5) premium 影子模型升版 `premium-11-ridge10` → `premium-12-ridge10`
+
+`vane/premium_model.py` 的 sigmoid 修正（logit → 真概率）改变了 `old_promo_p`
+特征的尺度，属**语义变更**，故版本号升版：旧工件会被 `_artifact_ready` 按版本
+不符**直接拒用**（避免旧工件在新语义下被静默错配打分）。目录名仍是
+`out/research/vane/premium11/`（合同/工件路径冻结，不做目录迁移）。
+
 ### 评分校准闭环（calibrate.py）
 
 每日收盘后运行 `main.py` 自动归档信号 → 之后随时运行 `python calibrate.py`，

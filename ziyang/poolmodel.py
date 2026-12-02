@@ -25,6 +25,7 @@ import os
 
 import fstore
 import numpy as np
+from trade_rules import limit_price
 
 from . import config as C
 
@@ -32,6 +33,17 @@ POOL_MODEL_JSON = os.path.join(C.DATA_DIR, "model", "pool_model.json")
 SR_MODEL_JSON = os.path.join(C.DATA_DIR, "model", "success_rate.json")
 
 _MB = C.MAIN_BOARD_PREFIXES   # 主板口径（包内单一源，此前 4 处手抄）
+
+
+def _rebind_paths() -> None:
+    """随 config.set_out_dir/use_seat 重绑本模块导入期路径常量（复审#7）。
+
+    两个模型件路径在 import 时按当时 C.DATA_DIR 算定；先于 --out 下发被导入时
+    不重绑会读写旧输出树。由 config._bind_paths 调用（只重绑已导入者）。
+    """
+    global POOL_MODEL_JSON, SR_MODEL_JSON
+    POOL_MODEL_JSON = os.path.join(C.DATA_DIR, "model", "pool_model.json")
+    SR_MODEL_JSON = os.path.join(C.DATA_DIR, "model", "success_rate.json")
 
 
 # ================================================================ 共享工具
@@ -95,6 +107,16 @@ _POOL_FEAT_NAMES = ["lianban", "pct", "turnover", "vr", "log_price", "pos20",
                     "ch_switch", "ch_momentum", "ch_stir"]
 
 
+def _is_one_word_open(prev_close: float, open_px: float) -> bool:
+    """次日开盘是否一字（开盘 ≥ 涨停价 − 1厘）。
+
+    涨停价口径统一走 trade_rules.limit_price（整数分四舍五入的唯一实现）。
+    单独成函数是为了让「本模块确实走统一取整口径」可被网格测试直接钉住
+    （tests/test_logic.py::test_ziyang_limit_price_matches_trade_rules）。
+    """
+    return open_px >= limit_price(prev_close) - 0.001
+
+
 def train_pool_model(bars_cache: dict) -> dict:
     """月度走样前训练「次日赚钱概率」模型（票池层）。
 
@@ -118,9 +140,12 @@ def train_pool_model(bars_cache: dict) -> dict:
             j = _next_bar(S, d)
             if j is None or j + 1 >= len(S["dates"]):
                 continue
-            # 一字剔除
-            limit = round(float(S["close"][i]) * 1.10, 2)
-            if float(S["open"][j]) >= limit - 0.001:
+            # 一字剔除（涨停价口径统一走 trade_rules.limit_price：整数分四舍五入
+            # 的唯一实现。此前此处自算 round(close*1.10, 2)，在昨收尾数 5 分的价位
+            # 上低一分 → 「开盘价 = 低一分那一档」也会满足 >= limit-0.001 被误判
+            # 一字剔除，0.01~999.99 元网格上误剔 1231 个价位（方向单一：只多剔、
+            # 不会少剔），训练样本被系统性少掉一批本应可成交的准一字开盘。
+            if _is_one_word_open(float(S["close"][i]), float(S["open"][j])):
                 continue
             ret = (float(S["close"][j]) / float(S["open"][j]) - 1.0) * 100.0
             r["_y"] = 1.0 if ret > 0 else 0.0
@@ -240,7 +265,8 @@ def train_success_rate(bars_cache: dict) -> dict:
         # 日级特征
         ztc = sum(1 for S2 in stocks.values()
                   if (i2 := S2["idx"].get(d)) is not None
-                  and np.isfinite(S2["hpct"][i2]) and S2["hpct"][i2] >= 9.5)
+                  and np.isfinite(S2["hpct"][i2])
+                  and S2["hpct"][i2] >= C.ZT_GENE_APPROX)
         d0 = (dt.date.fromisoformat(d) - dt.timedelta(days=7)).isoformat()
         seat_5d = sum(len(v) for k, v in netbuy.items() if d0 <= k < d)
         s_vals = [scores[k] for k in top3]
