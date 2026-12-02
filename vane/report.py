@@ -44,10 +44,34 @@ def _pick_line(r: dict) -> list[str]:
             f" · {_fbt_hhmm(r.get('fbt') or '')}封"
             f" · {_ltsz_yi(r.get('ltsz'))}"
             + (f" · {r['industry']}" if r.get("industry") else ""))
+    # 席位主力分（hotseats.annotate 写入行内）：合力=买入榜 8 家以上；未打标则不显示
+    if r.get("seat_tier") is not None:
+        flags = (("合力" if (r.get("n_seats") or 0) >= 8 else "")
+                 + ("·当红" if r.get("hot_n") else "") + ("·散户簇" if r.get("crowd") else ""))
+        head += (f" ｜席位分{r['seat_tier']:+d}（买入榜 {r.get('n_seats', 0)} 家"
+                 + (f"·{flags.strip('·')}" if flags else "") + "）")
     # ISO 日期取 [5:] → "MM-DD"；板链直观展示断板分布
     chain = "→".join(x[5:] for x in r["round_dates"])
-    return [head, f"     板链 {chain}",
-            _turn_line(r) if r.get("turn_days") else ""]
+    out = [head, f"     板链 {chain}",
+           _turn_line(r) if r.get("turn_days") else ""]
+    if r.get("hot_seats"):
+        out.append(f"     当红席位：{'、'.join(r['hot_seats'])}")
+    if r.get("turn_contrib") is not None:
+        out.append(f"     换手项 {r['turn_contrib']:+.2f} → 融合分 {r['fuse_score']:+.2f}"
+                   f"（影子#{r.get('fuse_rank', '—')}，不切生产）")
+    return out
+
+
+def _shadow_lines(tf: dict) -> list[str]:
+    """换手融合影子区块：只读 daily_sync 挂进 result 的摘要。"""
+    if (tf or {}).get("status") != "ok":
+        return []
+    top = tf.get("fuse_top") or []
+    if not top:
+        return []
+    return (["", f"▎换手融合影子（不切生产）· 与生产重合 {tf.get('overlap')}/{C.TOP_N}",
+             "  " + " ｜ ".join(f"#{i + 1} {c} {n}" for i, (c, n) in enumerate(top))
+             + f"｜{tf.get('n')} 只候选已留痕（python -m vane.turnfuse report 看累计）"])
 
 
 def render(result: dict) -> str:
@@ -61,8 +85,11 @@ def render(result: dict) -> str:
         "─" * RULE_W,
         f"口径：明晋5(4板)与明晋6(5板)合并取前{C.TOP_N}｜板=收盘封板｜同轮断板间隔"
         f"≤{C.MAX_GAP}个交易日｜仅主板非ST",
-        f"换手门槛：本轮（涨停日+断板日）至少 {C.TURN_GATE_DAYS} 个交易日换手"
-        f"≥{C.TURN_GATE_PCT:g}% 才占名额，不设上限",
+        (f"换手门槛：本轮（涨停日+断板日）至少 {C.TURN_GATE_DAYS} 个交易日换手"
+         f"≥{C.TURN_GATE_PCT:g}% 才占名额，不设上限"
+         if C.TURN_GATE_MODE == "hard" else
+         f"换手：本轮（涨停日+断板日）换手≥{C.TURN_GATE_PCT:g}% 的天数只作参考、"
+         "不占名额（2026-12-02 起；回测见 research_log 五AF）"),
         ("排序：模型主排（三日模型）｜影子=板高 > 断板少 > 跨度紧凑 > 封成比"
          if meta else
          "排序：板高 > 断板少 > 跨度紧凑 > 封成比 > 封板时间（启发式）"),
@@ -97,7 +124,10 @@ def render(result: dict) -> str:
     if gated_out:
         lines.append("")
         lines.append(f"▎换手门槛外（本轮换手≥{C.TURN_GATE_PCT:g}% 不足 "
-                     f"{C.TURN_GATE_DAYS} 天 · 不占名额）")
+                     f"{C.TURN_GATE_DAYS} 天 · 不占名额）"
+                     if C.TURN_GATE_MODE == "hard" else
+                     f"▎换手未达标（本轮换手≥{C.TURN_GATE_PCT:g}% 不足 "
+                     f"{C.TURN_GATE_DAYS} 天 · 仅参考，不占名额）")
         for r in gated_out:
             lines.append(f"  · {r['code']} {r['name']:<8} {r['label']}"
                          f"(晋{r['B'] + 1})  高换手 {r.get('turn_hi')}/"
@@ -122,6 +152,7 @@ def render(result: dict) -> str:
         b0_s = ", ".join(ps.get("B0_top3") or [])
         lines.append(f"  A(新溢价) {a_s}｜B1(旧晋级) {b1_s}｜B0(启发式) {b0_s}"
                      f"｜重合 A·B1 {ps.get('overlap_A_B1', 0)}｜B2 等权 {ps.get('B2_n', 0)} 只")
+    lines += _shadow_lines(result.get("turnfuse"))
     ladder = result.get("ladder") or {}
     if ladder:
         lad_s = "｜".join(f"{b}板×{n}" for b, n in ladder.items())

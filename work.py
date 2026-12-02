@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import os
 
 import cache_store
 import outdir
@@ -71,11 +70,8 @@ def _ask_yes_no(trade_date: dt.date, latest: dt.date, workers: int, cal) -> None
         print(f"更新失败: {e}")
         return
     _show_report(trade_date, latest, results, skipped, cands, ctx, calendar=cal)
-    from pipeline import run_calibrate_quiet
-    run_calibrate_quiet(OUT_DIR)
-    if os.environ.get("WORK_WITH_RESEARCH") == "1":
-        from pipeline import run_research_update_quiet
-        run_research_update_quiet(OUT_DIR)
+    from pipeline import run_after_report
+    run_after_report(pulled=True, out_dir=OUT_DIR)      # 拉数+训练过 → 收尾全链
 
 
 def _menu(status, latest: dt.date, workers: int, cal) -> None:
@@ -115,11 +111,10 @@ def _menu(status, latest: dt.date, workers: int, cal) -> None:
             continue
         status[idx] = (trade_date, True)
         _show_report(trade_date, latest, results, skipped, cands, ctx, calendar=cal)
-        from pipeline import run_calibrate_quiet
-        run_calibrate_quiet(OUT_DIR)
-        if os.environ.get("WORK_WITH_RESEARCH") == "1":
-            from pipeline import run_research_update_quiet
-            run_research_update_quiet(OUT_DIR)
+        # pulled：选的是「待更新」日期，本次真拉了数+训练过 → 收尾全链
+        # （校准 → 研究缓存 → 风向标影子采集）；只看已更新的日期仅校准
+        from pipeline import run_after_report
+        run_after_report(pulled=not updated, out_dir=OUT_DIR)
 
 
 def main():

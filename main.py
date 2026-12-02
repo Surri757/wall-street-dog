@@ -137,11 +137,9 @@ def main():
     print(f"滚动窗口: 周内滚动，最多保留最近 {ROLLING_DAYS} 个交易日，窗口外自动清理。")
     print("口径: 仅主板收盘封板股参与二板判定；2连板+五维评分≥70入池；连板数优先涨停池。")
     print("数据仅供复盘研究，不构成投资建议。")
-    from pipeline import run_calibrate_quiet
-    run_calibrate_quiet(args.out)
-    if args.with_research:
-        from pipeline import run_research_update_quiet
-        run_research_update_quiet(args.out)
+    # 报告后的收尾链：校准恒跑，--with-research 追加研究缓存（实现见 pipeline.run_after_report）
+    from pipeline import run_after_report
+    run_after_report(with_research=args.with_research, out_dir=args.out)
 
 
 if __name__ == "__main__":

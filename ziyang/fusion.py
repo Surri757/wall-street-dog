@@ -5,8 +5,9 @@ v1（已废弃）＝紫阳画像分 + 开源画像分的独立似然加总——
 是「同日共击型」资金（游资接力链不存在），独立交集建模方向错误。
 v2 直接以**共击事件**为挖掘对象：
 
-1. 军团（SQUAD）＝紫阳东路的同日共击盟友（relay_map 实测 ≥4 次同日的游资型
-   营业部；高盛/总部类通道型资金剔除——被动承接无预测信息）。
+1. 军团（SQUAD）＝紫阳东路的同日共击盟友。v2 立项时是 relay_map 实测 ≥4 次同日的
+   游资型营业部；2026-12-01 起由 legion.py 每 3 个交易日凭共击战绩从头重选，
+   不按身份剔除任何具名席位（游资/量化/外资一视同仁）。
 2. 共击事件 ＝ 紫阳点火（主板净买>0 且涨停）∧ ≥1 军团席位同日净买。
 3. 共击前夜画像 ＝ 共击事件 D-1 的七维特征分布（与主甄选同分桶同平滑）。
 4. 共振甄选 ＝ 当日候选对「共击前夜画像」的对数提升度 + 三个手工先验
@@ -263,7 +264,7 @@ def co_attack_stats() -> dict:
                 if len(co) else None},
         "events": [{"date": str(r.date), "code": r.code, "name": r.name,
                     "partners": r.partners} for r in co.itertuples(index=False)],
-        "note": "共击=紫阳点火∧军团同日净买；军团=relay_map 实测同日≥4次的游资型席位",
+        "note": "共击=紫阳点火∧军团同日净买；军团=legion.json 现役 5 席（每 3 个交易日按共击战绩重选）",
     }
     fstore.write_json(fusion_json(), out, indent=2)
     return out
@@ -372,7 +373,7 @@ def render(fj: dict | None = None, res: dict | None = None) -> str:
     if fj:
         L += ["", "▎共击结构（v2 画像·fusion_profile.json）", ""]
         L += _w("  紫阳点火 %d 事件中，军团同日共击 %d 次（%s%%，%d 个交易日）；"
-                "军团=%s（高盛/总部类通道资金已剔除）"
+                "军团=%s（每 3 个交易日凭共击战绩重选，不按身份剔除）"
                 % (fj["n_ignition"], fj["n_co"], fj["co_pct"], fj["co_days"],
                    "、".join(fj["partner_counts"])))
         L += _w("  伙伴频次：" + "、".join(f"{k}×{v}" for k, v in fj["partner_counts"].items()))

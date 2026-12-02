@@ -32,6 +32,7 @@ from data_source import (cache_is_valid, fetch_concept_boards, fetch_spot,
 
 # 旁路子包 → (报告里的简称, 是否接收入口层已拉的交易日历)；顺序即同步顺序
 _BYPASS_MODULES = (("紫阳", "ziyang", False),      # 自带 baostock 磁盘日历
+                   ("带节奏席位", "hotseats", True),  # 先于风向标：风向标要读它的当红席位标签
                    ("风向标", "vane", True),
                    ("竞价采集", "auction", True))
 
@@ -462,3 +463,23 @@ def run_calibrate_quiet(out_dir: str = "out") -> None:
     入口层（main/work）在报告生成后调用——用户每天只需一个动作，研究侧数据自动滚动。
     """
     _run_child_quiet("calibrate.py", ["--out", out_dir], "校准", 600)
+
+
+def run_vane_premium_quiet() -> None:
+    """静默链跑 vane_premium_daily.py（premium11 影子样本采集兜底）。"""
+    _run_child_quiet("vane_premium_daily.py", [], "风向标影子采集", 900)
+
+
+def run_after_report(pulled: bool = False, with_research: bool = False,
+                     out_dir: str = "out") -> None:
+    """报告后的收尾链——main 与 work 的唯一挂点。
+
+    校准恒跑。研究缓存滚动在 pulled / with_research / WORK_WITH_RESEARCH=1 任一成立时跑；
+    风向标影子采集兜底只在 pulled 时跑。2026-12-01 起不再有计划任务，原 run_daily.bat
+    尾部两步全部改由 work 拉数后的收尾链触发。
+    """
+    run_calibrate_quiet(out_dir)
+    if pulled or with_research or os.environ.get("WORK_WITH_RESEARCH") == "1":
+        run_research_update_quiet(out_dir)
+    if pulled:
+        run_vane_premium_quiet()

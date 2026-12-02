@@ -114,7 +114,8 @@ def scan(trade_date: dt.date, window: int = C.WINDOW,
     if built.get("error"):
         return built
     picks, bench = select(built["rows"], top_n=C.TOP_N,
-                          board_range=C.BOARD_RANGE, key=order_key)
+                          board_range=C.BOARD_RANGE, key=order_key,
+                          gate=C.TURN_GATE_MODE)
     for i, r in enumerate(picks, 1):
         r["rank"] = i
         r["group"] = f"{r['B']}to{r['B'] + 1}"
@@ -218,6 +219,7 @@ def build_rows(trade_date: dt.date, window: int = C.WINDOW) -> dict:
             "B": st["B"], "span": st["span"], "breaks": st["breaks"],
             "round_dates": st["round_dates"], "label": label(st),
             "close": prow["close"], "pct": prow["pct"],
+            "amount": amount,                      # 当日成交额（换手融合影子用）
             "fbt": prow["fbt"], "industry": prow["industry"],
             "ltsz": _num_or_none(prow["ltsz"]),
             "seal_ratio": (round(fund / amount, 2)

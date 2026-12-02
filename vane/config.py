@@ -24,6 +24,9 @@ BOARD_RANGE = (4, 5) # 入围本轮板数：4=明晋5组，5=明晋6组（≥6 �
 # 整体不改变晋级/开→开结果（4 板略差、5 板明显更好）；用户知情后决定采用。
 TURN_GATE_DAYS = 3
 TURN_GATE_PCT = 10.0   # 百分数口径（10.0 = 换手率 10%）
+# 门槛的「占名额」作用（2026-12-02 用户选 C，依据 research_log 五AF）：
+# "off"=不占名额、不剔除；"hard"=2026-11-25 旧行为。门槛统计两种模式都照算。
+TURN_GATE_MODE = "off"
 
 # ── 路径 ──────────────────────────────────────────────────────────────
 # 此前硬编码 "out"：用 --out D:\foo 运行时，主流程缓存/台账/报告落在 D:\foo，
@@ -39,6 +42,7 @@ def _apply_paths(out_dir: str) -> None:
     global MODEL_DIR, MODEL_JSON, MODEL_LGR_JSON, MODEL_XGB_JSON
     global MODEL_PREV_JSON, ISO_JSON, RETRAIN_DIFF_JSON
     global PREMIUM_DIR, PREMIUM_MODEL_JSON, PREMIUM_SHADOW_JSON, PREMIUM_SHADOW_CSV
+    global TURNSHADOW_PARAMS, TURNSHADOW_CSV
     DATA_DIR = os.path.join(out_dir, "research", "vane")
     LEDGER_CSV = os.path.join(DATA_DIR, "ledger.csv")
     REPORT_TXT = os.path.join(DATA_DIR, "report_latest.txt")
@@ -55,6 +59,9 @@ def _apply_paths(out_dir: str) -> None:
     PREMIUM_MODEL_JSON = os.path.join(PREMIUM_DIR, "premium_model.json")
     PREMIUM_SHADOW_JSON = os.path.join(PREMIUM_DIR, "shadow_daily.json")
     PREMIUM_SHADOW_CSV = os.path.join(PREMIUM_DIR, "shadow_daily.csv")
+    # 换手融合影子：参数件随快照发布，影子台账随 --out 重算
+    TURNSHADOW_PARAMS = os.path.join(os.path.dirname(__file__), "turnfuse_params.json")
+    TURNSHADOW_CSV = os.path.join(DATA_DIR, "turnfuse_shadow.csv")
 
 
 DATA_DIR = ""
@@ -62,6 +69,7 @@ LEDGER_CSV = REPORT_TXT = LAST_SCAN_JSON = TURNOVER_DIR = ""
 MODEL_DIR = MODEL_JSON = MODEL_LGR_JSON = MODEL_XGB_JSON = ""
 MODEL_PREV_JSON = ISO_JSON = RETRAIN_DIFF_JSON = ""
 PREMIUM_DIR = PREMIUM_MODEL_JSON = PREMIUM_SHADOW_JSON = PREMIUM_SHADOW_CSV = ""
+TURNSHADOW_PARAMS = TURNSHADOW_CSV = ""
 _apply_paths(_OUT_DIR)
 
 # ── 三日模型（2026-11-22 立项，口径冻结见 vane/RESEARCH.md） ─────────
@@ -117,15 +125,17 @@ def set_out_dir(out_dir: str) -> None:
     _apply_paths(out_dir)
     _ensure_in_data_dir(LEDGER_CSV, REPORT_TXT, LAST_SCAN_JSON, TURNOVER_DIR,
                         PREMIUM_MODEL_JSON, PREMIUM_SHADOW_JSON,
-                        PREMIUM_SHADOW_CSV)
+                        PREMIUM_SHADOW_CSV, TURNSHADOW_CSV)
 
 
 _ensure_in_data_dir(LEDGER_CSV, REPORT_TXT, LAST_SCAN_JSON, TURNOVER_DIR,
-                    PREMIUM_MODEL_JSON, PREMIUM_SHADOW_JSON, PREMIUM_SHADOW_CSV)
+                    PREMIUM_MODEL_JSON, PREMIUM_SHADOW_JSON, PREMIUM_SHADOW_CSV,
+                    TURNSHADOW_CSV)
 
 # ── 复用主工程口径（不复制数值，防分叉） ─────────────────────────────
 __all__ = ["WINDOW", "MAX_GAP", "TOP_N", "BOARD_RANGE",
-           "TURN_GATE_DAYS", "TURN_GATE_PCT", "TURNOVER_DIR",
+           "TURN_GATE_DAYS", "TURN_GATE_PCT", "TURN_GATE_MODE", "TURNOVER_DIR",
+           "TURNSHADOW_PARAMS", "TURNSHADOW_CSV",
            "DATA_DIR", "LEDGER_CSV", "REPORT_TXT", "LAST_SCAN_JSON",
            "CADENCE_DAYS", "MODEL_DIR", "MODEL_JSON", "MODEL_LGR_JSON",
            "MODEL_XGB_JSON", "MODEL_PREV_JSON", "ISO_JSON",

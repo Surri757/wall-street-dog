@@ -2,14 +2,17 @@
 """交易日历与复盘日期解析。
 
 交易日历是全管线的地基（窗口滚动 / 缓存清理 / 旁路模块的「是否交易日」
-都靠它），所以这里做两件事，2026-11-24 补：
+都靠它），所以这里做三件事：
 
-- **进程内 memo**：同一进程多次调用只拉一次。此前 main 与 vane.daily_sync
-  各拉一次，每次都是一次 akshare 网络请求。
-- **本地副本兜底**：每次成功拉取都落一份 out/trade_calendar.txt；拉取失败
-  回退副本。此前失败即返回空日历，调用方各自退化（vane 甚至退化成
+- **进程内 memo**（2026-11-24 补）：同一进程多次调用只拉一次。此前 main 与
+  vane.daily_sync 各拉一次，每次都是一次 akshare 网络请求。
+- **本地副本兜底**（2026-11-24 补）：每次成功拉取都落一份 out/trade_calendar.txt；
+  拉取失败回退副本。此前失败即返回空日历，调用方各自退化（vane 甚至退化成
   「非空池=交易日」——历史池对非交易日回声最后一个交易日，周五的板会被
   数三次，再写进不可改写的预注册台账）。
+- **落盘前校验**（2026-12-01 补）：新拉的日历比副本末日更早、或天数比副本少
+  一大截，按截断处理——不覆盖副本、改用副本。此前只要非空就落盘，接口哪天
+  返回半截日历，好副本就被覆盖，而且不自愈（副本越短，下次越容易通过）。
 
 空日历（[]）= 「不知道哪些天是交易日」，调用方必须显式处理，不得默认今天。
 """
@@ -33,6 +36,10 @@ CALENDAR_FILE = os.path.join("out", "trade_calendar.txt")
 
 _MEMO: Optional[list[dt.date]] = None
 _MEMO_DAY: Optional[dt.date] = None
+
+# 落盘校验的容差（天）：交易所修订节假日只会增减一两天，不该被拦；真被截断的
+# 日历少的是成百上千天
+_SHRINK_TOL = 10
 
 
 def set_out_dir(out_dir: str) -> None:
@@ -64,28 +71,49 @@ def _load_copy() -> list[dt.date]:
         return []
 
 
+def _degraded(new: list[dt.date], old: list[dt.date]) -> str:
+    """新拉的日历相对本地副本是否「截断/残缺」：是则返回原因，否则返回空串。
+
+    没有副本（首次运行）无从比较，返回空串。只认两种明确的坏结果：
+    末日早于副本（未来的交易日丢了，收盘/周末判断会跟着错）、天数比副本
+    少超过 _SHRINK_TOL（被截断）。
+    """
+    if not old:
+        return ""
+    if new[-1] < old[-1]:
+        return f"末日 {new[-1]} 早于副本 {old[-1]}"
+    if len(new) < len(old) - _SHRINK_TOL:
+        return f"{len(new)} 天，比副本少 {len(old) - len(new)} 天"
+    return ""
+
+
 def trade_calendar(refresh: bool = False) -> list[dt.date]:
     """全量交易日历（升序）。memo → 网络拉取 → 本地副本 → []。
 
     refresh=True 强制重拉（长驻进程跨零点后自动按日期失效，无需手动）。
+    拉取结果相对本地副本截断/残缺时，按拉取失败处理：不落盘，回退副本。
     """
     global _MEMO, _MEMO_DAY
     today = clock.cn_today()
     if _MEMO and _MEMO_DAY == today and not refresh:
         return list(_MEMO)
     cal = _fetch()
-    if cal:
+    local = _load_copy()
+    why = _degraded(cal, local) if cal else ""
+    if cal and not why:
         _MEMO, _MEMO_DAY = cal, today
         try:
             fstore.write_text(CALENDAR_FILE, "\n".join(f"{d:%Y-%m-%d}" for d in cal))
         except OSError as e:                                  # noqa: BLE001 副本失败不影响本次
             print(f"  [提示] 交易日历副本落盘失败: {e}")
         return list(cal)
-    cached = _load_copy()
+    cached = local
     if cached:
         tail = ("——副本未覆盖今天，交易日判断不可靠，请检查网络后重跑"
                 if cached[-1] < today else "")
-        print(f"  [警告] 交易日历拉取失败，使用本地副本"
+        head = (f"拉取结果不完整（{why}），不覆盖本地副本" if why
+                else "拉取失败")
+        print(f"  [警告] 交易日历{head}，使用本地副本"
               f"（{cached[0]} ~ {cached[-1]}）{tail}")
     return cached
 

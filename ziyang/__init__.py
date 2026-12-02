@@ -116,13 +116,20 @@ def daily_sync(trade_date: dt.date | None = None) -> str:
         print(f"[紫阳] 军团刷新失败（{type(e).__name__}），先验沿用旧档")
     try:
         from . import legion
-        lmsg = legion.daily_tick()              # 月边界自动重排（评审段全离线）
+        lmsg = legion.daily_tick()              # 每 3 个交易日从头重选；其余日刷新证据与权重
         print(f"[军团] {lmsg}")
         if not getattr(lmsg, "ok", True):
             degraded.append(f"军团进化降级（{getattr(lmsg, 'error', None) or lmsg}）")
     except Exception as e:                      # noqa: BLE001 进化失败沿用现名单
         degraded.append(f"军团进化失败（{type(e).__name__}）")
         print(f"[军团] 进化失败（{type(e).__name__}: {e}），沿用现有名单")
+    # 共击画像每日刷新（2026-12-01）：放在军团 tick 之后，读到当日名单
+    try:
+        from .fusion import co_attack_stats
+        co_attack_stats()
+    except Exception as e:                      # noqa: BLE001 画像失败不阻断主链
+        degraded.append(f"共击画像刷新失败（{type(e).__name__}）")
+        print(f"[紫阳] 共击画像刷新失败（{type(e).__name__}），沿用旧画像")
     vmsg = "核验跳过（异常）"
     try:
         t0 = _time.time(); vmsg = ledger.verify(today, seat); t["核验"] = _time.time() - t0

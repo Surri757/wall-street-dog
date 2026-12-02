@@ -92,6 +92,13 @@ def daily_sync(trade_date: dt.date | None = None,
         # sync_status.json 失真、主报告失败提示不出现
         return SyncMsg(f"风向标：{built['error']}", ok=False, error=built["error"])
     rows = built["rows"]
+    # 席位结构（2026-12-01 用户定向：带节奏席位做主力，原模型排序降为辅助）：给候选行
+    # 算买入榜席位家数 / 当红席位 / 散户簇 → 主力分 seat_tier，并留痕到 hotseats/tags.csv。
+    try:
+        import hotseats
+        hotseats.annotate(rows, f"{trade_date:%Y-%m-%d}")
+    except Exception as e:                     # noqa: BLE001
+        print(f"[风向标] 席位结构失败（{type(e).__name__}: {e}），按原排序")
     if meta:
         try:
             from . import model
@@ -103,8 +110,14 @@ def daily_sync(trade_date: dt.date | None = None,
             order_key = None
     else:
         order_key = None
+    # 排序键 = (−seat_tier, 原键)：主力分高者先占名额，同分之内仍按模型/启发式
+    try:
+        import hotseats
+        order_key = hotseats.main_key(order_key)
+    except Exception as e:                     # noqa: BLE001
+        print(f"[风向标] 席位主力排序不可用（{type(e).__name__}: {e}），按原排序")
     picks, bench = select(rows, top_n=C.TOP_N, board_range=C.BOARD_RANGE,
-                          key=order_key)
+                          key=order_key, gate=C.TURN_GATE_MODE)
     for i, r in enumerate(picks, 1):
         r["rank"] = i
         r["group"] = f"{r['B']}to{r['B'] + 1}"
@@ -114,7 +127,7 @@ def daily_sync(trade_date: dt.date | None = None,
     gated = [{"code": r["code"], "name": r["name"], "label": r["label"],
               "B": r["B"], "turn_hi": r.get("turn_hi"),
               "turn_days": r.get("turn_days"), "turn_miss": r.get("turn_miss", 0)}
-             for r in bench if r.get("turn_ok") is False]
+             for r in in_range if r.get("turn_ok") is False]
     result = dict(built, picks=picks, bench=bench, model_meta=meta,
                   model_note=mnote)
 
@@ -123,9 +136,16 @@ def daily_sync(trade_date: dt.date | None = None,
     miss_days = built.get("miss_days") or []
     note = ("缺池日 " + "、".join(miss_days)) if miss_days else ""
     rmsg = ledger.register(trade_date, picks, regen_same_day=True, note=note)
+    # 3a) 换手融合影子（只影子，不切生产）：与生产名单并排留痕；任何失败隔离
+    try:
+        from . import turnfuse
+        result["turnfuse"] = turnfuse.shadow(rows, order_key, trade_date)
+    except Exception as e:                     # noqa: BLE001 影子失败不影响生产
+        print(f"[风向标] 换手融合影子异常（{type(e).__name__}: {e}），不影响主排")
+        result["turnfuse"] = {"status": f"shadow_error:{type(e).__name__}"}
     ledger.mark_scanned(trade_date, len(picks),
                         len(miss_days), gated=gated,
-                        miss_day_list=miss_days)
+                        miss_day_list=miss_days, turnfuse=result.get("turnfuse"))
 
     # 3b) premium11 溢价影子对照：独立工件/台账，只出影子榜；任何失败留痕，
     #     不阻断旧晋级模型主排与后续微调。须在 report.render 前挂入 result，
@@ -168,9 +188,14 @@ def daily_sync(trade_date: dt.date | None = None,
     # 断板日换手率取不到 = 该票可能被误挡：必须大声说出来，不能淹没在明细里
     lack = [f"{r['name']}×{r['turn_miss']}天" for r in in_range if r.get("turn_miss")]
     l_s = f"｜⚠换手缺数据（该票按已知天数判定，稍后重跑可补）：{'、'.join(lack)}" if lack else ""
+    gate_s = (f"换手达标 {n_pass}/{len(in_range)}（不占名额）" if C.TURN_GATE_MODE == "off"
+              else f"换手门槛 {n_pass}/{len(in_range)}")
+    tf = result.get("turnfuse") or {}
+    tf_s = (f"｜融合影子重合 {tf.get('overlap')}/{C.TOP_N}"
+            if tf.get("status") == "ok" else "")
     return (f"风向标同步：名额 {len(picks)}/{C.TOP_N}"
-            f"｜换手门槛 {n_pass}/{len(in_range)}"
-            f"｜梯队 {lad_s or '无2板+'}｜{m_s}｜{fmsg}｜{rmsg}{p_s}{l_s}")
+            f"｜{gate_s}"
+            f"｜梯队 {lad_s or '无2板+'}｜{m_s}｜{fmsg}｜{rmsg}{p_s}{tf_s}{l_s}")
 
 
 def section_lines(trade_date: dt.date) -> list[str]:
@@ -217,6 +242,14 @@ def section_lines(trade_date: dt.date) -> list[str]:
     mark = ledger.scanned_on(trade_date)
     if not rows and not mark:
         return []
+    # 席位结构留痕（hotseats.tags.csv）：零网络只读，有记录才显示
+    try:
+        import hotseats
+        seat_of = hotseats.tag_summary(trade_date.isoformat())
+    except Exception:                          # noqa: BLE001
+        seat_of = {}
+    tf = (mark or {}).get("turnfuse") or {}
+    contrib_of = tf.get("contrib") or {} if tf.get("status") == "ok" else {}
     lines = [
         T.bold("▎情绪风向标（4板晋5 / 5板晋6 · 三名额 · 明日晋级观察）"),
         "─" * 78,
@@ -256,10 +289,17 @@ def section_lines(trade_date: dt.date) -> list[str]:
         ms_s = f"模型分{ms:+.2f} " if ms is not None else ""
         shadow = r.get("shadow_rank")
         shadow_s = f"影子#{shadow}" if shadow else ""
+        seat = seat_of.get(r["code"])
+        seat_s = ""
+        if seat:
+            tier = seat["tier"]
+            flags = (("合力" if seat["n_seats"] >= 8 else "")
+                     + ("·当红" if seat["hot_n"] else "") + ("·散户簇" if seat["crowd"] else ""))
+            seat_s = f" ｜{T.bold(f'席位分{tier:+d}')}" + (f"（{flags.strip('·')}）" if flags else "")
         lines.append(
             f"  {star_s}#{r['rank']} {T.cyan(r['code'])} "
             f"{T.bold(r['name'])} {r['label']}(晋{int(r['B']) + 1})"
-            f"  {ms_s}{shadow_s}".rstrip())
+            f"  {ms_s}{shadow_s}".rstrip() + seat_s)
         chain = str(r.get("round_dates") or "")
         parts = chain.split("|")
         chain_s = "→".join(x[5:] if len(x) >= 10 else x for x in parts) \
@@ -269,17 +309,35 @@ def section_lines(trade_date: dt.date) -> list[str]:
             detail += f" · {r['industry']}"
         if r.get("turn_days"):
             detail += f" ｜ 高换手 {r['turn_hi']}/{r['turn_days']} 天"
+        tc = contrib_of.get(r["code"])
+        if tc is not None:
+            detail += f" ｜ 换手项 {tc:+.2f}"
         lines.append(f"     {detail}"
                      + (f" ｜ 板链 {chain_s}" if chain_s else ""))
-    # 被换手门槛挡下的候选：如实列出（用户看得出「谁被挡、为什么」，也知道不是漏了）
+        if seat:
+            lines.append(T.dim(f"     买入榜 {seat['n_seats']} 家席位"
+                               + (f" ｜ 当红：{'、'.join(seat['hot_seats'])}" if seat["hot_seats"] else "")
+                               + (" ｜ 散户簇在场" if seat["crowd"] else "")))
+    # 换手未达标：off 模式只作参考，且只列没进名额的；hard 模式保留旧标题
     gated = (mark or {}).get("gated") or []
-    if gated:
-        lines.append(T.dim("  换手门槛外（本轮换手≥"
-                           f"{C_TURN_PCT:g}% 不足 {C_TURN_DAYS} 天，不占名额）："))
-        for g in gated:
+    rest = [g for g in gated if g["code"] not in {r["code"] for r in rows}]
+    if rest:
+        head = ("换手未达标（仅参考，不占名额）：" if C.TURN_GATE_MODE == "off" else
+                f"换手门槛外（本轮换手≥{C_TURN_PCT:g}% 不足 {C_TURN_DAYS} 天，不占名额）：")
+        lines.append(T.dim(f"  {head}"))
+        for g in rest:
             miss = f"·{g['turn_miss']} 天缺数据" if g.get("turn_miss") else ""
             lines.append(T.dim(f"    {g['code']} {g['name']} {g['label']}"
                                f"（高换手 {g.get('turn_hi')}/{g.get('turn_days')} 天{miss}）"))
+    try:
+        from . import turnfuse as _tf
+        lines += _tf.mark_lines(tf)
+    except Exception:                          # noqa: BLE001
+        pass
+    if seat_of:
+        n_join = sum(1 for v in seat_of.values() if v["n_seats"] >= 8)
+        lines.append(T.dim(f"  席位分（买入榜≥8家 +2｜当红 +1｜散户簇 −1；同分内按模型）："
+                           f"今日封板 {len(seat_of)} 只留痕，合力 {n_join} 只"))
     s = ledger.summary()
     if s.get("n"):
         rate = s.get("promote_rate")

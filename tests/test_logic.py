@@ -4420,10 +4420,12 @@ def test_vane_turn_gate():
     import vane.turnover as VT
     from datasources import kline as K
 
+    keep_mode = VC.TURN_GATE_MODE
+    VC.TURN_GATE_MODE = "hard"                 # 本用例验证 2026-11-25 旧行为
     # ── 1) 纯函数层：门槛外的行永远不占名额，进落选观察 ──
     rows = [{"code": "600001", "B": 4, "span": 4, "breaks": 0, "seal_ratio": 9.0, "fbt": "0925"},
             {"code": "600002", "B": 5, "span": 5, "breaks": 0, "seal_ratio": 1.0, "fbt": "0930"}]
-    picks, bench = VE.select([dict(rows[0], turn_ok=False), rows[1]], 3, (4, 5))
+    picks, bench = VE.select([dict(rows[0], turn_ok=False), rows[1]], 3, (4, 5), gate="hard")
     assert [r["code"] for r in picks] == ["600002"]       # 启发式排第一的 4 连板被挡下
     assert [r["code"] for r in bench] == ["600001"]
 
@@ -4582,8 +4584,28 @@ def test_vane_turn_gate():
         assert "本轮换手% 20.0→30.0→12.0→5.0" in out
     finally:
         VC.LEDGER_CSV, VC.LAST_SCAN_JSON, VC.REPORT_TXT = keep
+        VC.TURN_GATE_MODE = keep_mode
         shutil.rmtree(tmp, ignore_errors=True)
     print("PASS vane turn gate")
+
+
+def test_vane_turn_gate_off_mode():
+    """2026-12-02 起默认 off：换手未达标不占名额、不剔除，候选池保持非空。"""
+    import vane.config as VC
+    import vane.engine as VE
+
+    keep = VC.TURN_GATE_MODE
+    VC.TURN_GATE_MODE = "off"
+    try:
+        rows = [{"code": "600001", "B": 4, "span": 4, "breaks": 0,
+                 "seal_ratio": 9.0, "fbt": "0925", "turn_ok": False},
+                {"code": "600002", "B": 5, "span": 5, "breaks": 0,
+                 "seal_ratio": 1.0, "fbt": "0930", "turn_ok": True}]
+        picks, bench = VE.select(rows, 3, (4, 5), gate=VC.TURN_GATE_MODE)
+        assert [r["code"] for r in picks] == ["600002", "600001"] and not bench
+    finally:
+        VC.TURN_GATE_MODE = keep
+    print("PASS vane turn gate off mode")
 
 
 def test_vane_turnover_breaker_granularity():
@@ -6238,7 +6260,7 @@ def test_ziyang_internal_degradation_and_empty_calendar():
             ZG, "_zy_ignitions",
             return_value=pd.DataFrame(columns=["交易日期", "股票代码", "d1"])))
         es.enter_context(mock.patch.object(ZG, "_save_state", return_value=None))
-        es.enter_context(mock.patch.object(ZG, "_ensure_member_csv",
+        es.enter_context(mock.patch.object(ZG, "_pull_csv",
                                            return_value=False))
         r = ZG.review(today=d)
         assert isinstance(r, SyncMsg) and r.ok is False, r
@@ -6288,294 +6310,14 @@ def test_ziyang_internal_degradation_and_empty_calendar():
     print("PASS ziyang internal degradation and empty calendar")
 
 
-def test_legion_prefetch_failure_enters_degraded_list():
-    """预取失败必须进结构化降级清单（第四轮 P2-1）。
-
-    此前 review() 预取 Top-10 挑战者明细时调用 _ensure_member_csv() 却**完全
-    忽略返回值**：成员已满（_admit() 根本不会被调用）时失败不进 decisions →
-    fails 为空 → review()/daily_tick() 返回 ok=True；缺失明细还让挑战者证据分
-    归零、悄悄改变换血判断。现在预取失败与 _admit() 失败共用同一去重台账
-    （按（席位, 原因类型）只记一条）。
-    """
-    from unittest import mock
-
-    import ziyang.legion as ZG
-    from syncmsg import SyncMsg
-
-    d = dt.date.today()
-    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
-
-    def _seed(members):
-        """真实落盘 legion.json（走真实 save/load 路径，不 mock 状态读写）。"""
-        os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
-        st = {"members": members,
-              "challengers": {"测试盟友甲": {"code": "10000099", "relay_n": 9}},
-              "last_review": "", "reviews": []}
-        with open(ZG.legion_json(), "w", encoding="utf-8") as f:
-            json.dump(st, f, ensure_ascii=False)
-        return st
-
-    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
-         mock.patch.object(ZG, "_ensure_member_csv", return_value=False) as mcsv, \
-         mock.patch.object(ZG, "probe_yyb_code", return_value=None):
-        # 场景 A：成员已满（5/5）→ 空位补齐与置换都不触发，_admit() 不会被调用
-        _seed({f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 6)})
-        r = ZG.review(today=d)
-        assert isinstance(r, SyncMsg) and r.ok is False, f"预取失败仍记成功: {r}"
-        assert "CSV 拉取失败" in (r.error or ""), r.error
-        assert "测试盟友甲" in (r.error or ""), r.error
-        assert (r.error or "").count("测试盟友甲") == 1, r.error
-        assert "成员 5/5" in str(r), str(r)      # 摘要仍是满员，但不得因此记成功
-        assert mcsv.called, "预取应尝试拉挑战者明细 CSV"
-        with open(ZG.legion_json(), encoding="utf-8") as f:
-            st = json.load(f)
-        deg = st.get("degraded") or []
-        assert len(deg) == 1, deg
-        assert deg[0]["seat"] == "测试盟友甲" and deg[0]["kind"] == "csv", deg
-        acts = [x.get("action") for x in (st.get("reviews") or [])]
-        assert "promote" not in acts and "swap" not in acts, acts  # 已满 → 无需 admit
-
-        # 场景 B：成员未满 → 预取与 _admit() 都失败，同一席位同一原因只记一条
-        _seed({f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 5)})
-        r2 = ZG.review(today=d, force=True)
-        assert r2.ok is False, r2
-        assert (r2.error or "").count("测试盟友甲") == 1, \
-            f"预取失败与 admit 失败须去重: {r2.error}"
-        with open(ZG.legion_json(), encoding="utf-8") as f:
-            st2 = json.load(f)
-        assert len(st2.get("degraded") or []) == 1, st2.get("degraded")
-    print("PASS legion prefetch failure enters degraded list")
 
 
-def test_legion_rerun_keeps_unresolved_degradation():
-    """连续两次评审：未解决的降级不得在重跑时被改记成成功（第四轮 P2-2）。
-
-    此前首次评审探码/CSV 失败后仍无条件写入 last_review=month 并返回 ok=False；
-    同日或同月再次 daily_sync 时 review() 直接早退返回 ok=True，紫阳 degraded
-    不再包含军团问题，sync_status.json 被覆盖成成功（降级就此消失）。现在降级
-    原因持久化进 legion.json，重跑的早退分支继续返回 ok=False。
-    """
-    import tempfile
-    import types
-    from unittest import mock
-
-    import pipeline as PL
-    import ziyang.legion as ZG
-    from syncmsg import SyncMsg
-
-    d = dt.date.today()
-    month = d.strftime("%Y-%m")
-    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
-    os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
-    with open(ZG.legion_json(), "w", encoding="utf-8") as f:
-        json.dump({"members": {f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 5)},
-                   "challengers": {"测试盟友甲": {"code": "10000099", "relay_n": 9}},
-                   "last_review": "", "reviews": []}, f, ensure_ascii=False)
-
-    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
-         mock.patch.object(ZG, "_ensure_member_csv", return_value=False):
-        # ① 首次评审失败：真实 save/load（不 mock load_state/_save_state）
-        r1 = ZG.review(today=d)
-        assert isinstance(r1, SyncMsg) and r1.ok is False, r1
-        assert "CSV 拉取失败" in (r1.error or ""), r1.error
-        with open(ZG.legion_json(), encoding="utf-8") as f:
-            st = json.load(f)
-        assert st.get("last_review") == month, st.get("last_review")
-        deg = st.get("degraded") or []
-        assert deg and deg[0]["seat"] == "测试盟友甲", deg
-
-        # ② 同月重跑：不得被改记成成功
-        r2 = ZG.review(today=d)
-        assert isinstance(r2, SyncMsg) and r2.ok is False, f"重跑被改记成成功: {r2}"
-        assert "CSV 拉取失败" in (r2.error or ""), r2.error
-        assert "已完成（跳过）" not in str(r2), str(r2)
-
-        # ③ sync_status.json 不得被覆盖成成功（真实 pipeline 落盘路径）
-        fake = types.ModuleType("__fake_legion_sync__")
-        fake.daily_sync = lambda td, **kw: ZG.daily_tick()
-        sys.modules[fake.__name__] = fake
-        keep = PL._BYPASS_MODULES
-        PL._BYPASS_MODULES = (("军团", fake.__name__, False),)
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                for _ in range(2):
-                    PL.sync_bypass_modules(d, out_dir=td)
-                    with open(os.path.join(td, "sync_status.json"), encoding="utf-8") as f:
-                        sst = json.load(f)
-                    assert sst["modules"][fake.__name__]["ok"] is False, sst
-                    assert sst["modules"][fake.__name__].get("error"), sst
-        finally:
-            PL._BYPASS_MODULES = keep
-            sys.modules.pop(fake.__name__, None)
-    print("PASS legion rerun keeps unresolved degradation")
 
 
-def test_legion_full_rerun_keeps_unverified_old_degradation():
-    """完整重跑不得清空「本轮未复验」的旧降级（第五轮 P1-1）。
-
-    维护者实测：某挑战者首轮因不在 Top-10、只在空位补齐池中被 _admit() 调用
-    而失败（降级进台账），随后空位被其他挑战者补齐；下次 force=True 或跨月
-    完整评审时该席位仍不在 Top-10 且成员已满 → 本轮既不预取也不 _admit()，
-    旧降级却因「每轮从空 dict 无条件覆盖台账」被清空 → 返回 ok=True（洗状态）。
-
-    现在台账按（席位, 原因类型）**继承**：只有本轮实际复验成功/恢复的条目才
-    清除；本轮没碰到的旧降级必须原样保留，评审继续返回 ok=False。
-    """
-    from unittest import mock
-
-    import ziyang.legion as ZG
-    from syncmsg import SyncMsg
-
-    d = dt.date.today()
-    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
-    A_CODE = "10000099"
-
-    def _challengers():
-        """12 个挑战者：盟友00 的 relay_n 最低（不在 Top-10 预取范围），
-        名字序也最前（空位补齐时第一个被 _admit()）。"""
-        out = {}
-        for i in range(12):
-            code = A_CODE if i == 0 else f"100001{i:02d}"
-            out[f"盟友{i:02d}"] = {"code": code, "relay_n": i}
-        return out
-
-    def _seed():
-        os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
-        st = {"members": {f"在任{i}": {"code": f"1000000{i}"}
-                           for i in range(1, 5)},
-              "challengers": _challengers(), "last_review": "", "reviews": []}
-        with open(ZG.legion_json(), "w", encoding="utf-8") as f:
-            json.dump(st, f, ensure_ascii=False)
-
-    def _csv_ok(code):
-        return code != A_CODE            # 盟友00 的明细始终拉不到
-
-    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
-         mock.patch.object(ZG, "_ensure_member_csv", side_effect=_csv_ok), \
-         mock.patch.object(ZG, "probe_yyb_code", return_value=None):
-        # ① 首轮：成员 4/5 → 空位补齐 → 盟友00 第一个被 _admit() 且明细失败
-        _seed()
-        r1 = ZG.review(today=d)
-        assert isinstance(r1, SyncMsg) and r1.ok is False, r1
-        assert "盟友00" in (r1.error or ""), r1.error
-        with open(ZG.legion_json(), encoding="utf-8") as f:
-            st = json.load(f)
-        deg = st.get("degraded") or []
-        assert [x["seat"] for x in deg] == ["盟友00"], deg
-        assert deg[0]["kind"] == "csv", deg
-        assert len(st["members"]) == 5, st["members"]      # 空位被其他挑战者补齐
-        assert "盟友00" not in st["members"], st["members"]
-
-        # ② 同月强制重跑（完整重跑）：盟友00 仍不在 Top-10、成员已满 → 本轮既不
-        #    预取也不入册 → 未复验的旧降级必须保留，且仍不得记成功
-        r2 = ZG.review(today=d, force=True)
-        assert isinstance(r2, SyncMsg) and r2.ok is False, \
-            f"未复验的旧降级被洗成成功: {r2}"
-        assert "盟友00" in (r2.error or ""), r2.error
-        with open(ZG.legion_json(), encoding="utf-8") as f:
-            st2 = json.load(f)
-        deg2 = st2.get("degraded") or []
-        assert [x["seat"] for x in deg2] == ["盟友00"], deg2
-    print("PASS legion full rerun keeps unverified old degradation")
 
 
-def test_legion_v5_state_migration_first_early_return():
-    """v5 旧状态升级到 v6 后，首次同月早退不得洗成功（第五轮 P1-2）。
-
-    v5 失败评审只写 last_review=month 与带 degraded:true 的 reviews 留痕，
-    **没有顶层 degraded 台账**；v6 加载旧文件后原样返回，同月非强制早退只读
-    不存在的顶层字段 → 直接 ok=True：部署新 head 后首次及后续同月正常运行
-    都会丢失旧降级信号。
-
-    现在 v6 从旧 reviews 留痕迁移还原未解决降级（补顶层台账），首次早退与
-    daily_tick() 都返回 ok=False。
-    """
-    from unittest import mock
-
-    import ziyang.legion as ZG
-    from syncmsg import SyncMsg
-
-    d = dt.date.today()
-    month = d.strftime("%Y-%m")
-    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
-    os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
-    # v5 形状的状态文件：有 last_review + reviews 留痕，**没有**顶层 degraded
-    v5_state = {
-        "members": {f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 6)},
-        "challengers": {"测试盟友甲": {"code": "10000099", "relay_n": 9}},
-        "last_review": month,
-        "reviews": [{"date": d.isoformat(), "action": "skip",
-                     "seat": "测试盟友甲", "reason": "CSV 拉取失败，留池待下月",
-                     "degraded": True}],
-    }
-    with open(ZG.legion_json(), "w", encoding="utf-8") as f:
-        json.dump(v5_state, f, ensure_ascii=False)
-
-    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
-         mock.patch.object(ZG, "_ensure_member_csv", return_value=True), \
-         mock.patch.object(ZG, "probe_yyb_code", return_value=None):
-        # ① 首次同月早退：不得洗成功
-        r = ZG.review(today=d)
-        assert isinstance(r, SyncMsg) and r.ok is False, \
-            f"旧状态首次早退被洗成成功: {r}"
-        assert "测试盟友甲" in (r.error or ""), r.error
-        # ② daily_tick()（生产主路径）同样不得记成功
-        r2 = ZG.daily_tick()
-        assert isinstance(r2, SyncMsg) and r2.ok is False, \
-            f"旧状态 daily_tick 被洗成成功: {r2}"
-        assert "测试盟友甲" in (r2.error or ""), r2.error
-
-    # ③ 迁移落盘：顶层台账补齐（后续运行直接读台账，不必再靠留痕还原）
-    with open(ZG.legion_json(), encoding="utf-8") as f:
-        st = json.load(f)
-    deg = st.get("degraded") or []
-    assert [x["seat"] for x in deg] == ["测试盟友甲"], deg
-    print("PASS legion v5 state migration first early return")
 
 
-def test_legion_probe_recovery_clears_probe_degradation():
-    """探码恢复时先清除该席位的 probe 降级（第五轮非阻塞项）。
-
-    预取探码失败后，若同轮 _admit() 探码成功但明细 CSV 仍失败，错误摘要不应
-    同时出现 probe 与 csv 两条原因（仍须保持 ok=False）。
-    """
-    from unittest import mock
-
-    import ziyang.legion as ZG
-    from syncmsg import SyncMsg
-
-    d = dt.date.today()
-    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
-    os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
-    st = {"members": {f"在任{i}": {"code": f"1000000{i}"}
-                       for i in range(1, 5)},
-          "challengers": {"盟友A": {"code": None, "relay_n": 9},
-                          "盟友B": {"code": "10000102", "relay_n": 8}},
-          "last_review": "", "reviews": []}
-    with open(ZG.legion_json(), "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False)
-
-    def _csv_ok(code):
-        return code != "10000099"         # 盟友A 探码后拿到的码，明细仍拉不到
-
-    # 探码：第一次（Top-10 预取）失败，第二次（_admit 入册前置）成功
-    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
-         mock.patch.object(ZG, "probe_yyb_code",
-                           side_effect=[None, "10000099"]), \
-         mock.patch.object(ZG, "_ensure_member_csv", side_effect=_csv_ok):
-        r = ZG.review(today=d)
-        assert isinstance(r, SyncMsg) and r.ok is False, r
-        err = r.error or ""
-        assert "盟友A" in err, err
-        assert "CSV 拉取失败" in err, err
-        assert "探码失败" not in err, f"探码已恢复，不应仍留在摘要里: {err}"
-        assert err.count("盟友A") == 1, err
-        with open(ZG.legion_json(), encoding="utf-8") as f:
-            st2 = json.load(f)
-        deg = st2.get("degraded") or []
-        assert len(deg) == 1, deg
-        assert deg[0]["seat"] == "盟友A" and deg[0]["kind"] == "csv", deg
-    print("PASS legion probe recovery clears probe degradation")
 
 
 def test_history_pool_backfill_commits_result():
@@ -6625,23 +6367,25 @@ def test_run_daily_batch_aggregates_exit_code():
     """
     import subprocess
     import tempfile
+    from pathlib import Path
     if os.name != "nt":
         print("SKIP run_daily batch exit code (非 Windows)")
         return
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(os.path.join(root, "run_daily.bat"), encoding="utf-8") as f:
         real = f.read()
-    steps = {
-        "main": '"%PY%" main.py >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
-        "cal": '"%PY%" calibrate.py >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
-        "res": '"%PY%" research_scan.py --update >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
-    }
+        steps = {
+            "main": '"%PY%" main.py >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
+            "cal": '"%PY%" calibrate.py >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
+            "res": '"%PY%" research_scan.py --update >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
+            "vane": '"%PY%" vane_premium_daily.py >> "%WSD_OUT_DIR%\\research\\vane\\automation\\logs\\run_daily_hook.log" 2>&1',
+        }
     for c1, c2, c3, want in ((1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1),
                              (0, 0, 0, 0), (1, 1, 1, 1),
                              (-1, 0, 0, 1), (0, -1, 0, 1), (0, 0, -1, 1),
                              (-1, -1, -1, 1)):
         txt = real
-        for key, code in (("main", c1), ("cal", c2), ("res", c3)):
+        for key, code in (("main", c1), ("cal", c2), ("res", c3), ("vane", 0)):
             assert steps[key] in txt, f"batch 步骤行变了，测试需同步: {key}"
             txt = txt.replace(
                 steps[key],
@@ -6651,6 +6395,8 @@ def test_run_daily_batch_aggregates_exit_code():
             bat = os.path.join(td, "run_daily_stub.bat")
             with open(bat, "w", encoding="utf-8") as f:
                 f.write(txt)
+            # 启动器的环境体检必须通过，测试才能走到三步退出码汇总
+            Path(td, "envcheck.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
             out = os.path.join(td, "out")
             env = dict(os.environ, WSD_OUT_DIR=out)
             r = subprocess.run(["cmd", "/c", bat], check=False, env=env,
@@ -7141,6 +6887,467 @@ def test_ziyang_memo_invalidated_on_rebind():
     print("PASS ziyang memo invalidated on rebind")
 
 
+
+
+def test_vane_turnfuse_shadow():
+    """换手融合影子榜（2026-12-02 用户选 C）：换手贡献 = 参数件系数 · 标准化换手特征，
+    缺失按训练中位数填补；特征全 T 收盘可知；与生产并排留痕（同日重跑保留已结算结果）；
+    结算与汇总；没参数件/没模型分时整节省略。全程离线。"""
+    import csv
+    import io
+    import math
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    import data_source as DS
+    import fstore
+    import vane.config as VC
+    import vane.turnfuse as TF
+    from vane.engine import sort_key
+
+    tmp = tempfile.mkdtemp(prefix="zc_tf_")
+    keep = {k: getattr(TF, k) for k in ("_PARAMS", "_LOADED", "_base20", "_vr5")}
+    keep_c = (VC.TURNSHADOW_CSV, DS.trade_calendar, DS.fetch_daily)
+    cal = [f"2026-10-{i:02d}" for i in range(1, 31)]            # 只用顺序，不当真实日历
+    keys = ["hs", "rel_hs_round", "amt_yi", "vr5", "hs_last_ratio"]
+    std = ["l_hs", "l_rel", "l_amt", "l_vr5", "l_hlr", "death_turn"] + [
+        f"{b}_x_zlcap" for b in ["l_hs", "l_rel", "l_amt", "l_vr5", "l_hlr"]]
+    params = {
+        "raw_median": dict(zip(keys, [8.0, 2.0, 5.0, 2.0, 1.0])),
+        "q01": dict(zip(keys, [0.5] * 5)), "q99": dict(zip(keys, [100.0] * 5)),
+        "mu": {k: 0.0 for k in std}, "sd": {k: 1.0 for k in std},
+        "coef": {k: 0.0 for k in std},
+        "lc_mean": 4.0, "lc_sd": 1.0,
+    }
+    params["mu"].update(l_hs=2.0, l_rel=math.log(2), l_amt=math.log(5), l_vr5=math.log(2),
+                        death_turn=0.1)
+    params["coef"].update(l_hs=-0.2, l_hlr=-0.1, death_turn=0.3, l_hs_x_zlcap=-0.05)
+    try:
+        VC.TURNSHADOW_CSV = os.path.join(tmp, "shadow.csv")
+        DS.trade_calendar = lambda: [dt.date.fromisoformat(x) for x in cal]
+        TF._PARAMS, TF._LOADED = params, True
+        TF._base20 = lambda code, cal_, i0: 5.0
+        TF._vr5 = lambda code, d, today: 2.5
+
+        # ── 换手贡献：系数 · 标准化特征；缺失按中位数；截尾；市值交互 ──
+        f = {"hs": math.exp(2.5), "hs_last_ratio": math.exp(0.5), "death_turn": 1,
+             "float_cap_yi": math.exp(5.0)}                    # 其余缺失 → 中位数
+        exp = -0.2 * 0.5 - 0.1 * 0.5 + 0.3 * 0.9 - 0.05 * 0.5   # 0.095
+        assert abs(TF.contrib(f) - exp) < 1e-9
+        all_med = -0.2 * (math.log(8) - 2.0) + 0.3 * (0 - 0.1)
+        assert abs(TF.contrib({}) - all_med) < 1e-9             # 全缺 = 不加分不扣分
+        assert abs(TF.contrib({"hs": 1000.0}) - TF.contrib({"hs": 100.0})) < 1e-12   # 截尾
+
+        # ── 特征：全 T 收盘可知，只读本轮逐日换手序列与当日池行 ──
+        row = {"code": "600001", "B": 4, "span": 5, "round_dates": [cal[10], cal[11], cal[14]],
+               "turn_seq": "12.0|11.0|—|3.0|3.0", "amount": 6e8, "ltsz": 5e9}   # 50 亿流通盘
+        g = TF.features(row, cal, cal[14], fetch=False)
+        assert (g["hs"], round(g["hs_last_ratio"], 4), g["amt_yi"], g["float_cap_yi"],
+                g["death_turn"], g["rel_hs_round"]) == (3.0, round(3 / 11, 4), 6.0, 50.0, 0, None)
+        hot = TF.features(dict(row, turn_seq="30.0|11.0|—|3.0|30.0"), cal, cal[14], fetch=False)
+        assert hot["death_turn"] == 1                           # 当日换手 >25% 且本轮有断板日
+        g = TF.features(row, cal, cal[14])                     # fetch：自身常态与量比
+        assert abs(g["rel_hs_round"] - 7.25 / 5.0) < 1e-9 and g["vr5"] == 2.5
+        assert TF.features(row, cal[:9], cal[14])["hs"] is None   # 日历没覆盖 → 全空
+
+        # ── 与生产并排留痕 ──
+        def cand(code, ms, hs):
+            return {"code": code, "name": f"票{code[-1]}", "B": 4, "breaks": 0, "span": 5,
+                    "seal_ratio": 1.0, "fbt": "0930", "seat_tier": 0, "model_score": ms,
+                    "round_dates": [cal[10], cal[11], cal[14]], "amount": 6e8, "ltsz": 5e9,
+                    "turn_seq": f"{hs}|{hs}|—|{hs}|{hs}"}
+        rows = [cand("600001", 1.0, 60.0), cand("600002", 0.9, 2.0),
+                cand("600003", 0.8, 20.0), cand("600004", 0.7, 1.0)]
+        for r, ns, hn, cr in zip(rows, [10, 2, 8, 1], [1, 0, 1, 0], [0, 0, 0, 1]):
+            r.update(n_seats=ns, hot_n=hn, crowd=bool(cr))
+        prod_key = lambda r: (-(r.get("seat_tier") or 0), -r["model_score"], sort_key(r))  # noqa: E731
+        tf = TF.shadow(rows, prod_key, dt.date.fromisoformat(cal[14]))
+        assert tf["status"] == "ok" and tf["n"] == 4
+        order = {r["code"]: (r["prod_rank"], r["fuse_rank"]) for r in rows}
+        assert order == {"600001": (1, 3), "600002": (2, 1), "600003": (3, 4), "600004": (4, 2)}
+        assert all(r["fuse_score"] == r["model_score"] + r["turn_contrib"] for r in rows)
+        assert rows[0]["turn_contrib"] < 0 < rows[1]["turn_contrib"]   # 高换手扣分、低换手加分
+        assert tf["overlap"] == 2 and [c for c, _ in tf["fuse_top"]] == ["600002", "600004", "600001"]
+        csv_rows = list(csv.DictReader(io.StringIO(Path(VC.TURNSHADOW_CSV).read_text("utf-8-sig"))))
+        assert len(csv_rows) == 4 and {r["date"] for r in csv_rows} == {cal[14]}
+        assert all(r["promoted"] == "" for r in csv_rows)
+        assert {r["code"]: r["n_seats"] for r in csv_rows} == {"600001": "10", "600002": "2",
+                                                               "600003": "8", "600004": "1"}
+        assert "换手融合影子（不切生产）" in "\n".join(TF.mark_lines(tf)) and TF.mark_lines({}) == []
+        # 同日重跑：已结算的结果列保留
+        for r in csv_rows:
+            if r["code"] == "600001":
+                r["ret1"], r["promoted"] = "0.02", "0"
+        fstore.write_csv(VC.TURNSHADOW_CSV, TF.SHADOW_COLS, csv_rows, quoting=csv.QUOTE_NONNUMERIC)
+        TF.shadow(rows, prod_key, dt.date.fromisoformat(cal[14]))
+        again = {r["code"]: r for r in TF._read()}
+        assert again["600001"]["promoted"] == "0" and again["600002"]["promoted"] == ""
+        # 结算：T+1 收盘涨幅 ≥ 晋级口径；T+1 一字买不进单独打标；汇总同时给原始/可成交口径
+        def fake_bars(code, today):
+            close1 = 10.2 if code in ("600001", "600004") else 11.5
+            if code == "600002":                       # 融合第 1 名：T+1 一字，只记录、不剔除
+                o1 = h1 = l1 = 11.5
+            else:
+                o1, h1, l1 = 10.1, max(close1, 10.3), 10.0
+            return pd.DataFrame({"date": [cal[14], cal[15]], "close": [10.0, close1],
+                                 "open": [10.0, o1], "high": [10.0, h1], "low": [10.0, l1]})
+        DS.fetch_daily = fake_bars
+        assert TF.settle(dt.date.fromisoformat(cal[15])) == 4
+        got = {r["code"]: r for r in TF._read()}
+        assert got["600002"]["impossible"] == "1" and got["600001"]["impossible"] == "0"
+        rep = TF.report(dt.date.fromisoformat(cal[15]))
+        assert "第 1 名晋级率" in rep and "生产 0.0% ｜ 融合 100.0%" in rep
+        assert "一字板不剔除、不顺延，只看强度与合力" in rep
+        assert "可成交口径" not in rep and "合力档（买入榜≥8家）" in rep
+        assert "合力" in rep and "非合力" in rep
+        assert TF.settle(dt.date.fromisoformat(cal[15])) == 0    # 幂等
+        # 没参数件 / 没模型分：整节省略，不抛
+        TF._PARAMS, TF._LOADED = None, True
+        assert TF.contrib({"hs": 3.0}) == 0.0
+        assert TF.shadow(rows, prod_key, dt.date.fromisoformat(cal[14])) == {"status": "no_params"}
+        TF._PARAMS = params
+        plain = [dict(r, model_score=None) for r in rows]
+        assert TF.shadow(plain, prod_key, dt.date.fromisoformat(cal[14])) == {"status": "no_model"}
+    finally:
+        for k, v in keep.items():
+            setattr(TF, k, v)
+        VC.TURNSHADOW_CSV, DS.trade_calendar, DS.fetch_daily = keep_c
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS vane turnfuse shadow")
+
+
+def test_run_after_report_chain():
+    """报告后收尾链的触发规则（2026-12-01 起无计划任务，全链由 work 拉数触发）：
+    校准恒跑；研究缓存看 pulled / with_research / 环境变量；影子采集兜底只看 pulled。"""
+    calls = []
+    names = ["run_calibrate_quiet", "run_research_update_quiet", "run_vane_premium_quiet"]
+    saved = {n: getattr(pipeline, n) for n in names}
+    saved_env = os.environ.pop("WORK_WITH_RESEARCH", None)
+    try:
+        for n in names:
+            setattr(pipeline, n, lambda *a, n=n, **k: calls.append(n))
+
+        calls.clear()
+        pipeline.run_after_report()                    # 只看「已更新」日期
+        assert calls == names[:1], calls
+
+        calls.clear()
+        pipeline.run_after_report(pulled=True)         # 选「待更新」日期：拉数+训练后
+        assert calls == names, calls
+
+        calls.clear()
+        pipeline.run_after_report(with_research=True)  # main.py --with-research
+        assert calls == names[:2], calls
+
+        os.environ["WORK_WITH_RESEARCH"] = "1"
+        calls.clear()
+        pipeline.run_after_report()
+        assert calls == names[:2], calls
+    finally:
+        for n, fn in saved.items():
+            setattr(pipeline, n, fn)
+        if saved_env is None:
+            os.environ.pop("WORK_WITH_RESEARCH", None)
+        else:
+            os.environ["WORK_WITH_RESEARCH"] = saved_env
+
+    # 挂点唯一：两个入口都只经 run_after_report，不得再各自手抄一份链
+    # （sync_bypass_modules 立项前的教训：手抄清单漏挂 vane）
+    from pathlib import Path
+    w_src = Path("work.py").read_text(encoding="utf-8")
+    m_src = Path("main.py").read_text(encoding="utf-8")
+    assert w_src.count("run_after_report(") == 2 and "run_calibrate_quiet" not in w_src
+    assert m_src.count("run_after_report(") == 1 and "run_research_update_quiet" not in m_src
+    print("PASS run_after_report 触发规则")
+
+
+def test_legion_reselect_every_three_trading_days():
+    """军团引擎（2026-12-01 用户定向）：每 3 个交易日从头重选——在任没有保护；
+    不按身份剔除任何具名席位（游资/量化一视同仁，只有聚合通道账户不入池），
+    战绩门槛对所有人一样；候选池按席位代码去重、已知盟友的全名不再占坑；
+    探码有预算、失败有记忆；非评审日证据与权重照常刷新。全程离线（触点全部打桩）。"""
+    import tempfile
+    from pathlib import Path
+    from ziyang import legion as LG
+
+    tmp = tempfile.mkdtemp(prefix="zc_legion_")
+    patch = ("legion_json", "relay_raw", "relay_pool_raw", "KNOWN_FULL",
+             "_trade_cal", "_zy_ignitions", "_seat_events", "_has_csv", "_pull_csv",
+             "_probe", "_load_raw", "_zy_events_since", "_lhb_buy")
+    keep = {k: getattr(LG, k) for k in patch}
+    d = dt.date
+    cal = {(d(2026, 11, 30) + dt.timedelta(days=i)).isoformat():
+           (d(2026, 11, 30) + dt.timedelta(days=i)).weekday() < 5 for i in range(14)}
+    ign = pd.DataFrame({"交易日期": [d(2026, 11, 20)], "股票代码": ["600001"], "d1": [3.0]})
+
+    def ev(*ages):                    # 共击事件：距 12-01 的天数
+        return {(d(2026, 12, 1) - dt.timedelta(days=a), "600001") for a in ages}
+
+    def score(*ages):                 # 证据分 = Σ 0.5^(距今天数/45)
+        return round(sum(0.5 ** (a / 45) for a in ages), 3)
+
+    cofires = {
+        "A": ev(11, 18, 25),          # 甲 2.283
+        "B": ev(11, 18, 25),          # 乙 2.283
+        "C": ev(19, 26, 33),          # 丙 2.019
+        "D": ev(21, 28, 35),          # 丁 1.956
+        "E": ev(22, 29, 36),          # 戊：末位在任 1.922
+        "F": ev(20, 27, 34),          # 己：挑战者 1.986——只略强于戊
+        "G": ev(61, 62),              # 庚：90 日内只共击 2 次，不够战绩门槛
+        "J": ev(15, 17, 19),          # 壬：共击次数够多，但出手 300 次 → 共击率约 1%
+    }
+    own = {c: sorted(d for d, _ in evs) for c, evs in cofires.items()}   # 自己的出手日
+    own["J"] = sorted(own["J"] + [d(2026, 12, 1) - dt.timedelta(days=i)
+                                  for i in range(1, 91) for _ in range(10)])  # 窗口内 900 次
+    have = set("ABCDEFGJ")            # 明细档就位的席位
+    probed, pulled = [], []
+    names = (["中信证券股份有限公司上海分公司",
+              "华泰证券股份有限公司苏州吴中大道证券营业部",
+              "华泰证券股份有限公司苏州大道东证券营业部"]
+             + [f"测试证券股份有限公司第{i:02d}营业部" for i in range(30)])
+    raw = pd.DataFrame([{"seat": "ziyang", "code": "600002", "day": "2026-11-25",
+                         "tag": "cur", "partner": n, "amt": 1e7} for n in names]
+                       + [{"seat": "ziyang", "code": "600002", "day": "2026-11-25",
+                           "tag": "cur", "partner": "深股通专用", "amt": 9e8},  # 聚合通道
+                          {"seat": "ziyang", "code": "600004", "day": "2026-11-18",
+                           "tag": "cur",
+                           "partner": "东方财富证券股份有限公司拉萨金融城南环路证券营业部",
+                           "amt": 1e7},                       # 旧档案里的无码席位：同榜样本
+                          {"seat": "kyxadj", "code": "600002", "day": "2026-11-25",
+                           "tag": "cur", "partner": "开源证券股份有限公司西安西大街证券营业部",
+                           "amt": 1e7}])       # 西大街自己的榜：不该进紫阳的候选池
+    state = {                          # 旧版档案：月份串 + 污染过的候选池
+        "members": {n: {"code": c, "evidence": {"score": 99}}
+                    for n, c in zip("甲乙丙丁戊", "ABCDE")},
+        "challengers": {
+            "己": {"code": "F", "relay_n": 3, "evidence": {}},
+            "庚": {"code": "G", "relay_n": 2, "evidence": {}},
+            "壬": {"code": "J", "relay_n": 9, "evidence": {}},
+            "开源证券股份有限公司西安太华路证券营业部": {"code": "10477800", "relay_n": 8},
+            "开源太华路": {"code": "10477800", "relay_n": 8},          # 同码两条 → 合并
+            "甲氏证券股份有限公司甲营业部": {"code": "A", "relay_n": 5},  # 现任全名（同码）
+            "乙氏证券股份有限公司乙营业部": {"code": None, "relay_n": 7},  # 现任全名（无码）
+            "高盛(中国)证券有限责任公司上海世纪大道证券营业部": {"code": "X", "relay_n": 9},
+            "东方财富证券股份有限公司拉萨金融城南环路证券营业部": {"code": None, "relay_n": 4},
+        },
+        "reviews": [{"date": "2026-11-22", "action": "hold", "seat": "—", "reason": "旧"}],
+        "last_review": "2026-11", "member_n": 5}
+    lj = os.path.join(tmp, "legion.json")
+    try:
+        LG.legion_json = lambda: lj
+        LG.relay_raw = LG.relay_pool_raw = lambda: os.path.join(tmp, "none.json")
+        LG.KNOWN_FULL = {"甲氏证券股份有限公司甲营业部": "甲",
+                         "乙氏证券股份有限公司乙营业部": "乙",
+                         "开源证券股份有限公司西安太华路证券营业部": "开源太华路"}
+        LG._trade_cal = lambda: cal
+        LG._zy_ignitions = lambda: ign
+        LG._seat_events = lambda code, ign: (cofires.get(code, set()), own.get(code, []))
+        LG._has_csv = lambda code: code in have
+        LG._pull_csv = lambda code: pulled.append(code) or False
+        LG._load_raw = lambda: raw
+        LG._zy_events_since = lambda last: []
+        LG._lhb_buy = lambda code, day: {}
+        LG._probe = lambda name, stock, day: probed.append(name) or (
+            "H" if name == "中信证券股份有限公司上海分公司" else None)
+        Path(lj).write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+        # ① 首届重选：旧版月份串视为到期；从头选，己以 1.986 换下 1.922 的戊
+        msg = LG.review(today=d(2026, 12, 1))
+        st = json.loads(Path(lj).read_text(encoding="utf-8"))
+        assert "军团重选" in msg, msg
+        assert set(st["members"]) == {"甲", "乙", "丙", "丁", "己"}, set(st["members"])
+        assert st["last_review"] == "2026-12-01"
+        assert st["reviews"][0]["action"] == "hold"            # 旧留痕保留
+        assert st["reviews"][-1]["in"] == ["己"] and st["reviews"][-1]["out"] == ["戊"]
+        assert st["members"]["甲"]["evidence"]["score"] == score(11, 18, 25)
+        assert st["members"]["甲"]["evidence"]["share"] == 1.0     # 出手全与紫阳同日同票
+        ch = st["challengers"]
+        # 两道战绩门槛对所有席位一样：只共击 2 次（庚）、共击率不足 3%（壬）都不入团
+        assert "壬" in ch and ch["壬"]["evidence"]["share"] < 0.03
+        assert not any(n.startswith(("甲氏", "乙氏")) for n in ch), ch.keys()
+        # 不按身份剔除：量化/外资/散户营业部照样凭战绩参选，只有聚合通道账户不入池
+        gs = [n for n in ch if "高盛" in n]
+        assert gs and ch[gs[0]]["code"] == "X" and "X" in pulled, ch.keys()
+        assert (ch["东方财富证券股份有限公司拉萨金融城南环路证券营业部"]["probe_tried"]
+                == "2026-12-01")
+        assert not any("深股通" in n for n in ch)
+        assert "庚" in ch                                       # 只共击 2 次：有码有档也不够门槛
+        assert "开源太华路" in ch and "开源证券股份有限公司西安太华路证券营业部" not in ch
+        assert ch["开源太华路"]["relay_n"] == 8
+        assert "开源西大街" not in ch                        # 西大街自己的榜不入紫阳池
+        # 探码：中信探到码 → 短名入池并尝试拉档；其余失败记日
+        assert ch["中信上海分公司"]["code"] == "H" and "H" in pulled and "10477800" in pulled
+        assert ch["华泰证券股份有限公司苏州吴中大道证券营业部"]["probe_tried"] == "2026-12-01"
+        assert "戊" in ch and ch["戊"]["code"] == "E"         # 降出者留在池里，随时可回来
+
+        # ② 节奏：每 3 个交易日一次（周二评 → 周三 2、周四 1、周五到期）
+        assert "还有 2 个交易日" in LG.review(today=d(2026, 12, 2))
+        assert "还有 1 个交易日" in LG.review(today=d(2026, 12, 3))
+        assert json.loads(Path(lj).read_text(encoding="utf-8"))["last_review"] == "2026-12-01"
+        assert "军团重选" in LG.review(today=d(2026, 12, 4))
+        assert "还有 1 个交易日" in LG.review(today=d(2026, 12, 8))   # 周一、周二各算 1 天
+        assert "军团重选" in LG.review(today=d(2026, 12, 9))
+        assert "军团重选" in LG.review(force=True, today=d(2026, 12, 10))  # 手动强制
+        assert LG._td_since("2026-12-04", d(2026, 12, 7)) == 1        # 周末不算交易日
+        LG._trade_cal = lambda: None
+        assert LG._td_since("2026-12-01", d(2026, 12, 4)) == 3        # 无日历退回自然日
+        assert LG._td_since("2026-11", d(2026, 12, 1)) == LG.REVIEW_EVERY_TD
+        LG._trade_cal = lambda: cal
+
+        # ③ 探码预算与失败记忆：34 个无码席位 → 首届只探 20 个；下次只探剩下的 14 个
+        assert len(probed) == 20 + 14, len(probed)
+        assert len(set(probed)) == 34 and "H" not in probed       # 无一重复
+
+        # ④ 非评审日：证据与权重照常重算落盘
+        st = json.loads(Path(lj).read_text(encoding="utf-8"))
+        st["members"]["甲"]["evidence"] = {"score": 0}
+        Path(lj).write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        msg = LG.daily_tick(today=d(2026, 12, 11))
+        st = json.loads(Path(lj).read_text(encoding="utf-8"))
+        assert "证据与权重已刷新" in msg and "还有 2 个交易日" in msg, msg
+        assert st["members"]["甲"]["evidence"]["score"] == score(21, 28, 35)
+        assert set(LG.seat_weights()) == set(st["members"])
+        assert all(w == 1.0 for w in LG.seat_weights().values())   # 样本 <10 不计质量
+
+        # ⑤ 短名派生：公司名 + 营业部名；撞名以代码尾号区分
+        assert LG._short_name("平安证券股份有限公司浙江分公司", "1", set()) == "平安浙江分公司"
+        base = LG._short_name("华泰证券股份有限公司苏州吴中大道证券营业部", "1", set())
+        assert base == "华泰苏州吴中大道"
+        assert LG._short_name("华泰证券股份有限公司苏州吴中大道证券营业部", "10012345",
+                              {base}) == "华泰苏州吴中大道#2345"
+
+        # ⑥ 共击画像接在每日同步里、且在军团 tick 之后（读到当日名单）
+        src = Path("ziyang/__init__.py").read_text(encoding="utf-8")
+        assert "co_attack_stats()" in src
+        assert src.index("legion.daily_tick()") < src.index("co_attack_stats()")
+    finally:
+        for k, v in keep.items():
+            setattr(LG, k, v)
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS legion 每3个交易日从头重选")
+
+
+def test_hotseats_board_and_vane_tags():
+    """带节奏席位榜（2026-12-01 用户定向：做风向标 4板/5板候选的主力，原排序为辅助）：
+    席位战绩只在涨停票上算；聚合通道/创业板不计；出手不足不参评；主力分 = 合力(买入榜
+    ≥8家) + 当红 − 散户簇；排序键 = (−主力分, 原键)；当日龙虎榜未发布 → 未知、退回原键；
+    留痕与回填；挂点顺序在风向标之前。全程离线。"""
+    import tempfile
+    from pathlib import Path
+    import hotseats as HS
+
+    tmp = tempfile.mkdtemp(prefix="zc_hot_")
+    keep = {k: getattr(HS, k) for k in
+            ("DAY_CACHE", "STATE_JSON", "HISTORY_JSON", "TAGS_CSV", "_fetch_day",
+             "_fetch_detail", "_sleep")}
+    d = dt.date
+    cal = [d(2026, 11, 16) + dt.timedelta(days=i) for i in range(14)
+           if (d(2026, 11, 16) + dt.timedelta(days=i)).weekday() < 5][:10]   # 10 个交易日
+    iso = [x.isoformat() for x in cal]
+    A = "甲证券股份有限公司上海分公司"      # 当红：买涨停票后溢价高（第 4 次买的不是涨停票）
+    B = "乙证券有限责任公司北京知春路证券营业部"
+    C = "丙证券股份有限公司杭州营业部"      # 只出手 1 次：不参评
+    CH = "机构专用"                         # 聚合通道：不计
+    D = "丁证券股份有限公司南京分公司"      # 只买创业板：主板口径下无事件
+    CROWD_SEAT = "东方财富证券股份有限公司拉萨金融城南环路证券营业部"   # 散户簇
+    OTHERS = [f"戊{i}证券股份有限公司第{i}营业部" for i in range(7)]    # 凑成合力
+    rets = {A: [6.0, 5.0, 4.0, 8.0], B: [1.0, 2.0, 3.0, 1.0], C: [20.0], CH: [30.0] * 6,
+            D: [15.0] * 5}
+    days, name_code, r1, pct = {}, {}, {}, {}
+    for i, day in enumerate(iso[:-1]):                    # 前 9 天：隔日结果已知
+        rows = []
+        for k, s in enumerate((A, B, C, CH, D)):
+            if i < len(rets[s]):
+                nm, code = f"股{k}{i}", ("300001" if s == D else f"6000{k}{i}")
+                rows.append([s, f"10{k}", [nm]])
+                name_code[nm], r1[(day, nm)] = code, rets[s][i]
+                pct[(day, nm)] = 10.0
+        days[day] = rows
+    pct[(iso[3], "股03")] = 5.0                          # 甲这一笔买的不是涨停票
+    days[iso[-1]] = ([[A, "100", ["涨停壹", "涨停贰"]], [B, "101", ["涨停贰"]],
+                      [CROWD_SEAT, "102", ["涨停壹"]]]
+                     + [[s, f"20{i}", ["涨停贰"]] for i, s in enumerate(OTHERS)])   # 当日榜
+    name_code.update({"涨停壹": "600990", "涨停贰": "600991"})
+
+    def fake_fetch_day(day):
+        return days.get(day, [])
+
+    def fake_fetch_detail(a, b):
+        return dict(name_code), r1, pct
+
+    try:
+        for k in ("DAY_CACHE", "STATE_JSON", "HISTORY_JSON", "TAGS_CSV"):
+            setattr(HS, k, os.path.join(tmp, Path(getattr(HS, k)).name))
+        HS._fetch_day, HS._fetch_detail = fake_fetch_day, fake_fetch_detail
+        HS._sleep = lambda: None
+        st = HS.compute(cal, iso[-1])
+        names = [m["short"] for m in st["members"]]
+        assert names == ["甲上海分公司", "乙北京知春路"], names   # 丙只出手 1 次；丁只买创业板
+        assert st["members"][0]["n"] == 3 and st["members"][0]["mean"] == 5.0   # 非涨停那一笔不算
+        assert abs(st["baseline"] - 42 / 8) < 1e-9 and st["baseline_n"] == 8    # 涨停票、已完成
+        assert st["members"][0]["today"] == ["涨停壹", "涨停贰"]
+        # 当日命中：涨停贰被两个当红席位买入；那天没有榜单缓存 → None（未知≠0）
+        assert HS.hits("600991", iso[-1]) == (2, sorted(names))
+        assert HS.hits("600990", iso[-1]) == (1, ["甲上海分公司"])
+        assert HS.hits("600990", iso[3]) is None
+        lines = HS.section_lines(cal[-1])
+        assert lines and "带节奏席位" in lines[0] and any("涨停壹" in x for x in lines)
+        assert HS.section_lines(cal[-2]) == []                   # 没算过的日子整节省略
+        # 候选席位结构与主力分：涨停贰=合力(9家)+当红 → +3；涨停壹=当红+散户簇 → 0；
+        # 不在买入榜 → 0。留痕同日重跑整日替换
+        rows = [{"code": "600990", "name": "涨停壹", "B": 4},
+                {"code": "600991", "name": "涨停贰", "B": 5},
+                {"code": "600888", "name": "没命中", "B": 4}]
+        assert HS.annotate(rows, iso[-1]) == 2
+        assert [(r["n_seats"], r["hot_n"], r["crowd"], r["seat_tier"]) for r in rows] == [
+            (2, 1, True, 0), (9, 2, False, 3), (0, 0, False, 0)]
+        assert rows[1]["hot_seats"] == sorted(names)
+        assert HS.annotate(rows, iso[-1]) == 2
+        tags = HS._tag_rows()
+        assert len(tags) == 3 and all(t["date"] == iso[-1] for t in tags)
+        ts = HS.tag_summary(iso[-1])
+        assert {c: v["tier"] for c, v in ts.items()} == {"600990": 0, "600991": 3, "600888": 0}
+        assert ts["600990"]["crowd"] is True and ts["600991"]["n_seats"] == 9
+        # 排序键 = (−主力分, 原键)：主力分高者先，同分内按原键——原排序是辅助，没被抛弃
+        key = HS.main_key(lambda r: r["name"])
+        assert [r["name"] for r in sorted(rows, key=key)] == ["涨停贰", "没命中", "涨停壹"]
+        bare = {"code": "x", "B": 4, "breaks": 0, "span": 4}
+        assert HS.main_key(None)(bare) == (0, (-4, 0, 4, float("inf"), "9999", "x"))  # 无席位信息→原键
+        # 龙虎榜未发布的日子：全部未知、不留痕
+        rows2 = [{"code": "600990", "name": "涨停壹", "B": 4}]
+        assert HS.annotate(rows2, iso[3]) == 0 and rows2[0]["seat_tier"] is None
+        assert all(t["date"] != iso[3] for t in HS._tag_rows())
+        # 回填：前一交易日的名额当时没留痕 → 用 vane 台账补上
+        from vane import ledger as VL
+        keep_rows = VL.rows_for
+        VL.rows_for = lambda day: ([{"code": "600030", "name": "丙", "B": 4}]
+                                   if day == cal[-2] else [])
+        try:
+            HS.compute(cal[:-1], iso[-2])                      # 前一日也算过榜单
+            msg = HS.backfill_prev(cal, iso[-1])
+            assert msg == f"｜回填 {iso[-2][5:]} 留痕 1 条", msg
+            assert HS.backfill_prev(cal, iso[-1]) == ""         # 已有留痕 → 不重复回填
+        finally:
+            VL.rows_for = keep_rows
+        # 挂点：带节奏席位在风向标之前同步（风向标要读它）；主报告独立成节；
+        # vane 的排序键经 main_key 组合后才截名额
+        import pipeline
+        mods = [m[1] for m in pipeline._BYPASS_MODULES]
+        assert mods.index("hotseats") < mods.index("vane")
+        src = Path("report.py").read_text(encoding="utf-8")
+        assert "hot_block = hotseats.section_lines(trade_date)" in src
+        assert "vane_block + hot_block + bypass_warn + summary + watch" in src
+        vsrc = Path("vane/__init__.py").read_text(encoding="utf-8")
+        assert vsrc.index("hotseats.annotate(") < vsrc.index("hotseats.main_key(order_key)")
+        assert vsrc.index("hotseats.main_key(order_key)") < vsrc.index("key=order_key")
+    finally:
+        for k, v in keep.items():
+            setattr(HS, k, v)
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS hotseats 带节奏席位做风向标主力")
+
+
 if __name__ == "__main__":
     # ── 运行目录隔离（全程有效，2026-12-02 复审 B-1）──────────────────────
     # 脚本入口此前只重定向了 TURNOVER_DIR 与 POOL_ARCHIVE，**漏了台账与状态
@@ -7240,6 +7447,11 @@ if __name__ == "__main__":
     test_round3_ziyang_guards()
     test_round4_optimization_equivalences()
     test_vane_turn_gate()
+    test_vane_turn_gate_off_mode()
+    test_vane_turnfuse_shadow()
+    test_run_after_report_chain()
+    test_legion_reselect_every_three_trading_days()
+    test_hotseats_board_and_vane_tags()
     test_vane_turnover_breaker_granularity()
     test_fetch_turnover_mixed_source_failure_propagates()
     test_turnover_format_drift_counts_as_source_failure()
@@ -7273,11 +7485,6 @@ if __name__ == "__main__":
     test_sync_status_structured_failure()
     test_ziyang_auction_degraded_sync_status()
     test_ziyang_internal_degradation_and_empty_calendar()
-    test_legion_prefetch_failure_enters_degraded_list()
-    test_legion_rerun_keeps_unresolved_degradation()
-    test_legion_full_rerun_keeps_unverified_old_degradation()
-    test_legion_v5_state_migration_first_early_return()
-    test_legion_probe_recovery_clears_probe_degradation()
     test_history_pool_backfill_commits_result()
     test_run_daily_batch_aggregates_exit_code()
     test_prune_spares_fresh_tmp()
